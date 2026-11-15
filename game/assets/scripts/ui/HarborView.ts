@@ -431,12 +431,16 @@ export class HarborView {
     const rows = this.model.tech(this.tree);
     this.list(s, 'NodeTree', r(12, 140, width - 24, height - 200), rows.length, 84, (row, i) => {
       const n = rows[i]; row.box('TechNode', r(0, 0, width - 24, 78));
-      // Riveted hexagonal node base under the icon (LOO-70 §4 tech-node skin).
-      row.skin('TechNodeBase', 'loo70_ui_tech_node', r(2, 17, 44, 44));
-      row.text('PrerequisiteLine', i ? '│' : '●', 8, 0, 12, 76, 18, C.mint);
-      row.text('NodeName', `${TREE_NAMES[n.tree]}  ${i + 1} / 20${n.learned ? ' · 已解锁' : ''}`, 26, 4, 190, 26, 14);
-      row.text('Requires', `${n.requires.length ? `前置 ${n.requires.join(' / ')}` : '分支起点'} · 增益 ${Math.round(n.effect * 100)}%`, 26, 30, 190, 20, 11, C.muted);
-      row.text('EstimatedCost', `${n.crystal} 荧晶 + ${n.core} 渊核`, 26, 52, 190, 20, 11, C.amber);
+      // Hex tier chip carries the node index; the label column starts clear of it (the
+      // old layout ran the prerequisite glyph and the title straight over the hexagon).
+      row.skin('TechNodeBase', 'loo70_ui_tech_node', r(4, 17, 44, 44));
+      const tier = row.text('TechTier', String(i + 1), 4, 28, 44, 22, 15, n.learned ? C.mint : n.enabled ? C.amber : C.muted);
+      tier.horizontalAlign = Label.HorizontalAlign.CENTER; tier.isBold = true;
+      const labelX = 56, labelW = width - 24 - 111 - labelX - 8;
+      const stateTitle = n.learned ? '已掌握' : n.enabled ? '可解锁' : '前置锁定';
+      row.text('NodeName', `${TREE_NAMES[n.tree]} · ${stateTitle}`, labelX, 5, labelW, 24, 14, n.learned ? C.mint : n.enabled ? C.text : C.muted);
+      row.text('Requires', `${n.requires.length ? `前置 ${n.requires.join(' / ')}` : '分支起点'} · 增益 ${Math.round(n.effect * 100)}%`, labelX, 31, labelW, 18, 11, C.muted);
+      row.text('EstimatedCost', `${n.crystal} 荧晶 + ${n.core} 渊核`, labelX, 53, labelW, 18, 11, C.amber);
       row.button(`unlock-${n.id}`, r(width - 111, 16, 75, 48), n.learned ? '已掌握' : n.enabled ? '解锁' : '前置锁定', () => this.command({ type: 'tech.unlock', nodeId: n.id }), n.enabled);
     });
   }
