@@ -138,13 +138,14 @@ export class SeaFx {
       const remaining = p.expiresTick - tick;
       mine.sprite.color = remaining * STEP_SECONDS <= .2 ? new Color(255, 184, 99, 255) : new Color(255, 255, 255, 255);
     } else {
-      // The pixel-tick halo art read as an abrupt second ring (user feedback); the live
-      // AOE edge is carried by the thin crisp circle alone.
+      // The tick-mark halo is the one ring the user wants to see; it always equals the
+      // live AOE diameter and rides the sonar point every tick (never a stale second ring).
       const at2 = toScreen(p.x, p.y, p.previousX, p.previousY);
-      this.glow.strokeColor = new Color(115, 255, 240, 215);
-      this.glow.lineWidth = 1.6;
-      this.glow.circle(at2.x, at2.y, p.radius);
-      this.glow.stroke();
+      const ring = this.acquire(`s${p.id}`, 'loo70_fx_sonar', 128, 128, true);
+      ring.node.setPosition(at2.x, at2.y, 0);
+      const diameter = Math.max(6, p.radius * 2);
+      ring.node.setScale(diameter / 128, diameter / 128, 1);
+      ring.sprite.color = new Color(115, 255, 240, 70);
     }
   }
 

@@ -81,11 +81,15 @@ test('torpedoes pool per projectile id with one wake and release cleanly', () =>
   fx.destroy();
 });
 
-test('sonic rings draw no sprite visual — the thin glow circle carries the AOE alone', () => {
+test('sonic halo is the tick-mark art, centred on the sonar point at the exact AOE diameter', () => {
   const root = new FakeNode('root'), fx = new lib.SeaFx(root, frames());
-  const ring = { ...body(2, 30, 40), kind: 'sonic', vx: 0, vy: 0, damage: 20, bornTick: 0, expiresTick: 24, owner: 0, range: 180, speed: 240, innerRadius: 60, triggerRadius: 0, radius: 90, hits: new Set() };
+  const ring = { ...body(11, 30, 40), kind: 'sonic', vx: 0, vy: 0, damage: 20, bornTick: 0, expiresTick: 24, owner: 0, range: 180, speed: 240, innerRadius: 60, triggerRadius: 0, radius: 90, hits: new Set() };
   fx.sync(battle({ projectiles: { values: () => [ring] } }), screen, 1);
-  assert.equal(fx.live.get('s2'), undefined, 'pixel-tick halo retired: no second ring, no pooled visual');
+  const halo = fx.live.get('s11');
+  assert.equal(halo.sprite.spriteFrame.name, 'sonar', 'the tick-mark art is the sole ring');
+  assert.equal(halo.node.position.x, 187.5 + 30, 'rides the sonar point (world→screen y flip applied)');
+  assert.equal(halo.node.position.y, 400 - 40);
+  assert.equal(halo.node.scale.x, 180 / 128, 'scale maps the exact live AOE diameter');
   fx.destroy();
 });
 
