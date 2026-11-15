@@ -101,10 +101,10 @@ test('enemy reward band uses its spawn depth after player travels deeper', () =>
 test('loadout movement and pickup radius affect actual movement and collection after restore', () => {
   const s = make({ battle: { spawn: false, weapons: [], playerSpeed: 240, pickupRadius: 30 } });
   s.setInput(1, 0); step(s); assert.equal(s.battle.player.x, 8);
-  s.battle.addLoot(50, 0, 10); step(s); assert.equal(s.snapshot.cargo.crystal, 10);
+  s.battle.addLoot(40, 0, 10); s.setInput(0, 0); step(s, 5); assert.equal(s.snapshot.cargo.crystal, 10); // pulled in, collected on arrival
   const restored = api.DiveSession.restore(s.checkpoint()); restored.advance(3);
-  restored.setInput(1, 0); step(restored); assert.equal(restored.battle.player.x, 24);
-  restored.battle.addLoot(65, 0, 10); step(restored); assert.equal(restored.snapshot.cargo.crystal, 20);
+  restored.setInput(1, 0); step(restored); assert.equal(restored.battle.player.x, 16);
+  restored.battle.addLoot(65, 0, 10); step(restored, 4); assert.equal(restored.snapshot.cargo.crystal, 20); // flying drop meets the moving diver
 });
 
 test('legacy enemy snapshots normalize identity and spawn depth before awarding drops', () => {

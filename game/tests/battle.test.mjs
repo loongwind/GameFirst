@@ -198,6 +198,20 @@ test('enemy death recycles once and full loot pool merges exact value before col
   steps(b, 30); assert.equal(b.stats.kills, 3); assert.equal(b.stats.lootCollected, 21);
 });
 
+test('magnet field pulls drops to the diver; loot vanishes on arrival, not at the field edge', () => {
+  const b = world({ pickupRadius: 60 });
+  b.addLoot(50, 0, 5);
+  const drop = [...b.loot.values()][0];
+  b.step();
+  assert.equal(b.loot.size, 1, 'field edge only pulls — no same-tick pop');
+  assert.equal(b.stats.lootCollected, 0);
+  assert.ok(drop.x < 50 && drop.x > 0, 'drop flew toward the diver');
+  assert.equal(drop.previousX, 50, 'interpolation trail points at the spawn spot');
+  steps(b, 40);
+  assert.equal(b.loot.size, 0, 'vanishes on arrival at the body');
+  assert.equal(b.stats.lootCollected, 5);
+});
+
 test('projectile saturation defers fire, fresh IDs survive old hit sets, and recycling clears every pool', () => {
   const b = world({ capacities: { enemies: 1, projectiles: 1 }, weapons: [{ kind: 'sonic', cooldownTicks: 1, speed: 300, range: 100 }] });
   let e = b.spawnEnemy({ x: 10, y: 0, hp: 100, speed: 0, radius: 1 });

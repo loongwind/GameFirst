@@ -8,6 +8,10 @@ import type { BattleOptions, Capacities, Effect, Enemy, FloatingText, Loot, Play
 import { BOSS_ENCOUNTERS, ENEMY_CATALOG, WORLD_BOUNDS, MIN_SPAWN_DISTANCE, SUNLIGHT_TUNING, enemyByKey, enemyStrength, layerAtDepth } from './SeaContent';
 import type { ContentProgress, SeaLayer } from './SeaContent';
 
+/** Magnetised drops fly to the diver at this speed before vanishing (user feedback:
+ *  loot must travel to the body, never pop at the field edge). */
+const MAGNET_PULL_SPEED = 340;
+
 export interface BattleCheckpoint {
   encounters?: string[];
   tick: number; player: Player; stats: Battle['stats']; random: number; nextSpawnTick: number;
@@ -394,11 +398,24 @@ export class Battle {
   private lootSystem(): void {
     for (const drop of this.pendingDrops) this.addLoot(drop.x, drop.y, drop.value);
     this.pendingDrops.length = 0;
-    for (const l of this.loot.values()) if (circlesOverlap(this.player.x, this.player.y, this.player.radius + this.pickupRadius, l.x, l.y, l.radius)) {
-      const accepted = this.collectLoot(l.value);
-      if (!Number.isFinite(accepted) || accepted < 0 || accepted > l.value) throw new RangeError('Invalid accepted loot');
-      this.stats.lootCollected += accepted; l.value -= accepted;
-      if (l.value <= 0) this.loot.release(l.id);
+    const reach = this.player.radius + this.pickupRadius;
+    for (const l of this.loot.values()) {
+      const dx = this.player.x - l.x, dy = this.player.y - l.y;
+      const distance = Math.hypot(dx, dy);
+      if (distance <= this.player.radius + l.radius) {
+        const accepted = this.collectLoot(l.value);
+        if (!Number.isFinite(accepted) || accepted < 0 || accepted > l.value) throw new RangeError('Invalid accepted loot');
+        this.stats.lootCollected += accepted; l.value -= accepted;
+        if (l.value <= 0) this.loot.release(l.id);
+        continue;
+      }
+      // Inside the magnet field the drop flies to the diver at pull speed and only
+      // vanishes on arrival (user feedback) — never a same-tick pop at the field edge.
+      if (distance <= reach) {
+        l.previousX = l.x; l.previousY = l.y;
+        const step = Math.min(distance, MAGNET_PULL_SPEED * STEP_SECONDS);
+        l.x += dx / distance * step; l.y += dy / distance * step;
+      }
     }
   }
 

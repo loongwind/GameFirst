@@ -51,8 +51,9 @@ test('all five tech trees affect runtime and duplicate ids cannot multiply the s
   for (let i = 0; i < 30; i++) s.advance(1 / 30);
   close(s.snapshot.oxygen, 120 - 1 / 1.2);
   close(s.battle.weapons[0].spec.range, WEAPON_DEFAULTS.sonic.range * 1.2);
-  const drop = s.battle.loot.acquire(); Object.assign(drop, { x: 25, y: 0, previousX: 25, previousY: 0, radius: 6, value: 10 });
-  s.advance(1 / 30); assert.equal(s.snapshot.cargo.crystal, 10);
+  const drop = s.battle.loot.acquire(); Object.assign(drop, { x: 19, y: 0, previousX: 19, previousY: 0, radius: 6, value: 10 });
+  for (let i = 0; i < 3; i++) s.advance(1 / 30); // magnetised drop flies in, then collects on arrival
+  assert.equal(s.snapshot.cargo.crystal, 10);
 });
 
 test('torpedoes live long enough to hit within the full special-tech targeting range', () => {
@@ -102,7 +103,8 @@ test('auxiliary gear changes actual health, movement, target range and loot pick
     }
     if (template === 'magnet') {
       const drop = s.battle.loot.acquire(); Object.assign(drop, { x: 50, y: 0, previousX: 50, previousY: 0, radius: 6, value: 11 });
-      s.advance(1 / 30); assert.equal(s.snapshot.cargo.crystal, 11);
+      for (let i = 0; i < 10; i++) s.advance(1 / 30); // drop pulled the whole field to the body
+      assert.equal(s.snapshot.cargo.crystal, 11);
     }
     state.inventory[0].equipped = false;
     assert.deepEqual(loadout(state), loadout(api.initialState()));
