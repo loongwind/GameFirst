@@ -113,7 +113,7 @@ export class HarborController extends Component {
       if (!art) return;
       const bundle = await new Promise<AssetManager.Bundle>((resolve, reject) => assetManager.loadBundle(art.bundle, (error, result) => error ? reject(error) : resolve(result)));
       const frame = await new Promise<SpriteFrame>((resolve, reject) => bundle.load(`${art.path}/spriteFrame`, SpriteFrame, (error, asset) => error ? reject(error) : resolve(asset as SpriteFrame)));
-      if (this.dead || this.posterCreatures.has(key)) { frame.decRef(); return; }
+      if (this.dead || this.posterCreatures.has(key)) { this.giveBack(frame); return; }
       const raw = (frame.texture as Texture2D | undefined)?.image as { data?: unknown; constructor?: { name?: string } } | undefined;
       const source = raw && drawableNames.includes(nameOf(raw)) ? raw : raw && drawableNames.includes(nameOf(raw.data)) ? raw.data : undefined;
       if (!source) return;
@@ -122,6 +122,15 @@ export class HarborController extends Component {
       const [sx, sy, sw, sh] = rect ?? [0, 0, art.width, art.height];
       this.posterCreatures.set(key, { source, sx, sy, sw, sh });
     }));
+  }
+
+  /** Loaded but never claimed: hand it back to the release manager. `decRef()` would also
+   *  decrement the reference some other loader holds on this very cached instance — a dive
+   *  view whose directory load shares the instance with this prewarm loses its loading-time
+   *  protection and receives the frame destroyed. tryRelease only frees when unclaimed.
+   *  Creator 3.8.8 keeps this primitive out of the public typings (@engineInternal). */
+  private giveBack(frame: SpriteFrame): void {
+    (assetManager as unknown as { getReleaseManager(): { tryRelease(asset: SpriteFrame): void } }).getReleaseManager().tryRelease(frame);
   }
 
   private drawLoading(): void {

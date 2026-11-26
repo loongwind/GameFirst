@@ -117,3 +117,12 @@ test('session consumes the actual service benefits object including sonar author
   assert.equal(e.economy.activeBenefits().sonar, false);
   session.setBenefits(e.economy.activeBenefits()); assert.equal(session.snapshot.oxygenCapacity, 120);
 });
+
+test('dive_start telemetry carries the derived seed so runs stay replayable', () => {
+  const { economy, dives } = env(); const s = dives.open('telemetry-seed', { battle: { spawn: false, weapons: [] } });
+  const start = economy.snapshot.events.find(event => event.name === 'dive_start');
+  assert.ok(start, 'opening a dive records its start');
+  assert.equal(start.properties.dive_id, 'telemetry-seed');
+  assert.equal(start.properties.seed, s.battle.seed);
+  assert.ok(Number.isInteger(start.properties.seed) && start.properties.seed > 0);
+});

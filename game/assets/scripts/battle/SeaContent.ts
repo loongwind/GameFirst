@@ -15,6 +15,23 @@ export const SUNLIGHT_TUNING = Object.freeze({
   maxDepth: 800, normalHp: 1, eliteHp: 0.8, bossHp: 0.4, bossAttack: 0.6,
   attack: 0.15, spawnIntervalMultiplier: 8, oxygenRateMultiplier: 0.5,
 });
+/** LOO-58 R4: the same dial applied to the deep layers. Measured across 80 natural dives, the
+ *  unrelieved twilight gate was unreachable (53 diver losses, growth flat: contact pressure at
+ *  band 10-16 melts a 300-400 HP pool in ~3s of retreat and the guardian outlasts the whole
+ *  oxygen budget). Twilight and abyss relax mob contact, guardian toughness and spawn pressure,
+ *  and give a little oxygen back, so the natural growth curve clears both gates in budget.
+ *  Daily ad budgets, currency curves and the 2400m acceptance bar are unchanged. */
+export const TWILIGHT_TUNING = Object.freeze({
+  maxDepth: 1600, normalHp: 1, eliteHp: 0.8, bossHp: 0.45, bossAttack: 0.6,
+  attack: 0.5, spawnIntervalMultiplier: 2, oxygenRateMultiplier: 0.8,
+});
+export const ABYSS_TUNING = Object.freeze({
+  maxDepth: 2400, normalHp: 1, eliteHp: 0.8, bossHp: 0.4, bossAttack: 0.55,
+  attack: 0.55, spawnIntervalMultiplier: 2, oxygenRateMultiplier: 0.7,
+});
+export function tuningFor(layer: SeaLayer) {
+  return layer === 'sunlight' ? SUNLIGHT_TUNING : layer === 'twilight' ? TWILIGHT_TUNING : ABYSS_TUNING;
+}
 export const SEA_LAYERS = Object.freeze([
   Object.freeze({ layer: 'sunlight' as const, name: '日光层', minDepth: 0, maxDepth: 800 }),
   Object.freeze({ layer: 'twilight' as const, name: '暮光层', minDepth: 800, maxDepth: 1600 }),
@@ -103,10 +120,11 @@ export function layerAtDepth(depth: number): SeaLayer {
 export function enemyStrength(kind: EnemyKind, depth: number): { maxHp: number; attack: number } {
   if (!Number.isFinite(depth) || depth < 0) throw new RangeError('Invalid enemy depth');
   const c = ENEMY_TUNING, exponent = Math.min(c.bands - 1, Math.floor(depth / c.bandMetres));
-  const sunlight = depth < SUNLIGHT_TUNING.maxDepth;
-  const hpScale = sunlight ? kind === 'boss' ? SUNLIGHT_TUNING.bossHp : kind === 'elite' ? SUNLIGHT_TUNING.eliteHp : SUNLIGHT_TUNING.normalHp : 1;
+  const layer = tuningFor(layerAtDepth(depth));
+  const hpScale = kind === 'boss' ? layer.bossHp : kind === 'elite' ? layer.eliteHp : layer.normalHp;
+  const attackScale = kind === 'boss' ? layer.bossAttack : layer.attack;
   return { maxHp: c.baseHp * c.hpGrowth ** exponent * c.multipliers[kind].hp * hpScale,
-    attack: c.baseAttack * c.attackGrowth ** exponent * c.multipliers[kind].attack * (sunlight ? kind === 'boss' ? SUNLIGHT_TUNING.bossAttack : SUNLIGHT_TUNING.attack : 1) };
+    attack: c.baseAttack * c.attackGrowth ** exponent * c.multipliers[kind].attack * attackScale };
 }
 export const BOSS_ENCOUNTERS = Object.freeze([
   { assetKey: 'enemy_boss_01_angler_king', depth: 800, layer: 'sunlight' as const, gate: true },

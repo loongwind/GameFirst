@@ -23,7 +23,7 @@ export class LocalDiveService {
   }
   private recordStart(session: DiveSession): void {
     if (Object.prototype.hasOwnProperty.call(this.economy.snapshot.receipts, `start:${session.diveId}`)) return;
-    this.economy.dispatch({ type: 'telemetry.record', opId: `start:${session.diveId}`, name: 'dive_start', properties: { dive_id: session.diveId, sea_layer: 0, cargo_free: session.cargoCapacity, oxygen_max: session.oxygenCapacity, power: 20 } });
+    this.economy.dispatch({ type: 'telemetry.record', opId: `start:${session.diveId}`, name: 'dive_start', properties: { dive_id: session.diveId, sea_layer: 0, cargo_free: session.cargoCapacity, oxygen_max: session.oxygenCapacity, power: 20, seed: session.battle.seed } });
   }
   save(session: DiveSession): void {
     this.economy.checkpoint({ savedAt: this.now(), startedAt: this.startedAt, session: session.checkpoint() } satisfies SavedDive);

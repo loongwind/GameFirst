@@ -1,11 +1,11 @@
 import { Pool } from './pool';
 import type { PoolCheckpoint } from './pool';
 import { SpatialGrid, circlesOverlap, segmentHitsCircle, expandingRingHitsCircle } from './geometry';
-import { body, resetBody, SeededRandom, STEP_SECONDS, weaponSpec } from './model';
+import { body, resetBody, seedForDive, SeededRandom, STEP_SECONDS, weaponSpec } from './model';
 import { SonarSteering, canMove } from './SonarSteering';
 import type { TerrainCircle } from './model';
 import type { BattleOptions, Capacities, Effect, Enemy, FloatingText, Loot, Player, Projectile, WeaponKind, WeaponState } from './model';
-import { BOSS_ENCOUNTERS, ENEMY_CATALOG, WORLD_BOUNDS, MIN_SPAWN_DISTANCE, SUNLIGHT_TUNING, enemyByKey, enemyStrength, layerAtDepth } from './SeaContent';
+import { BOSS_ENCOUNTERS, ENEMY_CATALOG, WORLD_BOUNDS, MIN_SPAWN_DISTANCE, SUNLIGHT_TUNING, enemyByKey, enemyStrength, layerAtDepth, tuningFor } from './SeaContent';
 import type { ContentProgress, SeaLayer } from './SeaContent';
 
 /** Magnetised drops fly to the diver at this speed before vanishing (user feedback:
@@ -15,7 +15,7 @@ const MAGNET_PULL_SPEED = 340;
 export interface BattleCheckpoint {
   encounters?: string[];
   tick: number; player: Player; stats: Battle['stats']; random: number; nextSpawnTick: number;
-  options: Pick<BattleOptions, 'spawn' | 'spawnIntervalTicks' | 'sunlightSpawnIntervalTicks' | 'weapons' | 'capacities' | 'obstacles' | 'dangerZones' | 'content' | 'playerSpeed' | 'pickupRadius'>;
+  options: Pick<BattleOptions, 'seed' | 'spawn' | 'spawnIntervalTicks' | 'sunlightSpawnIntervalTicks' | 'weapons' | 'capacities' | 'obstacles' | 'dangerZones' | 'content' | 'playerSpeed' | 'pickupRadius'>;
   content?: { defeatedBosses: string[]; openRifts: SeaLayer[] };
   weapons: WeaponState[]; pools: Record<'enemies' | 'projectiles' | 'loot' | 'texts' | 'effects', PoolCheckpoint>;
 }
@@ -34,6 +34,7 @@ export class Battle {
     return Object.freeze({ defeatedBosses: Object.freeze(Array.from(this.defeatedBosses)), openRifts: Object.freeze(Array.from(this.openRifts)),
       gateDepth: this.contentEnabled ? BOSS_ENCOUNTERS.find(b => b.gate && !this.defeatedBosses.has(b.assetKey))?.depth : undefined });
   }
+  seed = 1;
   readonly obstacles: readonly TerrainCircle[];
   readonly dangerZones: readonly TerrainCircle[];
   /** Presentation-owned depth gates (LOO-70 §3): when the neighbouring sea layer has not
@@ -83,7 +84,8 @@ export class Battle {
       return Object.freeze({ ...o });
     }));
     this.obstacles = terrain(options.obstacles); this.dangerZones = terrain(options.dangerZones);
-    this.random = new SeededRandom(options.seed ?? 1);
+    this.seed = options.seed ?? 1;
+    this.random = new SeededRandom(this.seed);
     this.autoSpawn = options.spawn ?? true;
     this.collectLoot = options.collectLoot ?? (value => value);
     this.onKill = options.onKill;
@@ -189,7 +191,7 @@ export class Battle {
   checkpoint(): BattleCheckpoint {
     const result: BattleCheckpoint = { tick: this.tick, player: { ...this.player }, stats: { ...this.stats }, random: this.random.checkpoint(), nextSpawnTick: this.nextSpawnTick,
       encounters: Array.from(this.encounters), content: { defeatedBosses: Array.from(this.defeatedBosses), openRifts: Array.from(this.openRifts) },
-      options: { content: this.contentEnabled, playerSpeed: this.player.speed, pickupRadius: this.pickupRadius, spawn: this.autoSpawn, spawnIntervalTicks: this.spawnInterval, sunlightSpawnIntervalTicks: this.sunlightSpawnInterval, weapons: this.weapons.map(w => ({ ...w.spec })), obstacles: this.obstacles, dangerZones: this.dangerZones,
+      options: { seed: this.seed, content: this.contentEnabled, playerSpeed: this.player.speed, pickupRadius: this.pickupRadius, spawn: this.autoSpawn, spawnIntervalTicks: this.spawnInterval, sunlightSpawnIntervalTicks: this.sunlightSpawnInterval, weapons: this.weapons.map(w => ({ ...w.spec })), obstacles: this.obstacles, dangerZones: this.dangerZones,
         capacities: { enemies: this.enemies.capacity, projectiles: this.projectiles.capacity, loot: this.loot.capacity, texts: this.texts.capacity, effects: this.effects.capacity } },
       weapons: this.weapons.map(w => ({ ...w, spec: { ...w.spec } })),
       pools: { enemies: this.enemies.checkpoint(), projectiles: this.projectiles.checkpoint(p => ({ ...p, hits: Array.from(p.hits) })),
@@ -198,7 +200,7 @@ export class Battle {
   }
   restore(saved: BattleCheckpoint): void {
     if (!saved || !Number.isSafeInteger(saved.tick) || saved.tick < 0 || !Number.isSafeInteger(saved.nextSpawnTick) || saved.nextSpawnTick < 1) throw new RangeError('Invalid battle checkpoint');
-    this.tick = saved.tick; this.nextSpawnTick = saved.nextSpawnTick; this.random.restore(saved.random);
+    this.tick = saved.tick; this.nextSpawnTick = saved.nextSpawnTick; this.seed = saved.options.seed ?? this.seed; this.random.restore(saved.random);
     Object.assign(this.player, saved.player); Object.assign(this.stats, saved.stats);
     this.weapons.splice(0, this.weapons.length, ...saved.weapons.map(w => ({ ...w, spec: { ...w.spec } })));
     this.enemies.restore(saved.pools.enemies, value => {
@@ -229,7 +231,11 @@ export class Battle {
     if (this.enemies.size === this.enemies.capacity) { this.stats.deferredSpawns++; return; }
     const angle = this.random.next() * Math.PI * 2, distance = 300 + this.random.next() * 100;
     const layer = this.activeContentLayer;
-    const interval = this.contentEnabled && layer === 'sunlight' ? this.sunlightSpawnInterval : this.spawnInterval;
+    // Per-layer encounter cadence: outside content mode the base interval applies; sunlight
+    // runs the onboarding pace, twilight and abyss their own relief multiplier.
+    const interval = !this.contentEnabled ? this.spawnInterval
+      : layer !== 'sunlight' ? Math.max(1, Math.round(this.spawnInterval * tuningFor(layer).spawnIntervalMultiplier))
+      : this.sunlightSpawnInterval;
     const candidates = this.contentEnabled ? ENEMY_CATALOG.filter(e => e.layer === layer && e.kind === (this.tick > 1 && Math.floor(this.tick / interval) % 6 === 5 ? 'elite' : 'normal')) : [];
     const identity = candidates.length ? candidates[Math.floor(this.random.next() * candidates.length)] : undefined;
     let x = this.player.x + Math.cos(angle) * distance, y = this.player.y + Math.sin(angle) * distance;

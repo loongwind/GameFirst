@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { withBrowser } from './browser-helpers.mjs';
 import { execFileSync } from 'node:child_process';
+import { withBrowser } from './browser-helpers.mjs';
 
 const target = process.env.WEB_TARGET || 'web-release';
 const root = fileURLToPath(new URL(`../build/${target}`, import.meta.url));
@@ -12,11 +12,20 @@ const balance = JSON.parse(await readFile(fileURLToPath(new URL('../../shared/co
 // SUNLIGHT_TUNING lives in SeaContent.ts (battle has no balance-table dependency); parse the
 // literal so the harness always uses the shipped first-layer numbers instead of a copy.
 const seaContentSource = await readFile(fileURLToPath(new URL('../assets/scripts/battle/SeaContent.ts', import.meta.url)), 'utf8');
-const SUNLIGHT = Object.fromEntries(['maxDepth', 'normalHp', 'eliteHp', 'bossHp', 'bossAttack', 'attack', 'spawnIntervalMultiplier', 'oxygenRateMultiplier']
-  .map(key => [key, Number(new RegExp(`${key}:\\s*(-?[0-9.]+)`).exec(seaContentSource)?.[1])]));
-if (!Object.values(SUNLIGHT).every(Number.isFinite)) throw new Error('SUNLIGHT_TUNING could not be parsed from SeaContent.ts');
+const LAYER_TUNING = Object.fromEntries(['SUNLIGHT', 'TWILIGHT', 'ABYSS'].map(name => {
+  const body = new RegExp(`export const ${name}_TUNING = Object.freeze\\({([^}]*)}\\)`).exec(seaContentSource)?.[1] ?? '';
+  const parsed = Object.fromEntries(['maxDepth', 'normalHp', 'eliteHp', 'bossHp', 'bossAttack', 'attack', 'spawnIntervalMultiplier', 'oxygenRateMultiplier']
+    .map(key => [key, Number(new RegExp(`${key}:\\s*(-?[0-9.]+)`).exec(body)?.[1])]));
+  if (!Object.values(parsed).every(Number.isFinite)) throw new Error(`${name}_TUNING could not be parsed from SeaContent.ts`);
+  const layer = name === 'SUNLIGHT' ? 'sunlight' : name === 'TWILIGHT' ? 'twilight' : 'abyss';
+  return [layer, parsed];
+}));
 const MAX_DIVES = Number(process.env.PROGRESS_MAX_DIVES || 80);
-const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' }).trim();
+// PRD §6.3: the core player dives 5-8 times a day. 4h steps → 6 dives per business day, so the
+// daily rescue/oxygen budgets rotate across the run exactly like they do for a real player.
+const DAY_STEP_HOURS = Number(process.env.PROGRESS_DAY_STEP_HOURS || 4);
+const KILL_SECONDS = Number(process.env.PROGRESS_KILL_SECONDS || 3);
+const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
 const runStartedAt = new Date().toISOString();
 
 async function diveReady(page) {
@@ -50,9 +59,12 @@ async function click(page, name) {
 
 test(`${target}: natural economy progression reaches all three sea layers without injected resources`, { timeout: 1_800_000 }, async () => {
   await mkdir(artifacts, { recursive: true });
+  const runStartedAtMs = Date.now();
   await withBrowser(root, async (page, _b, url) => {
     const errors = []; page.on('pageerror', e => errors.push(e.message));
     page.on('console', e => { if (e.type() === 'error') errors.push(e.text()); });
+    // Controllable wall clock, installed before the app boots so every service captures it.
+    await page.addInitScript(() => { const realNow = Date.now.bind(Date); window.__clockOffset = 0; Date.now = () => realNow() + (window.__clockOffset || 0); });
     // Test-side mock video driver: payouts stay behind the real AdService counters and eligibility.
     await page.goto(url);
     await page.evaluate(() => {
@@ -91,214 +103,204 @@ test(`${target}: natural economy progression reaches all three sea layers withou
     await diveReady(page);
     assert.equal(await page.evaluate(() => window.c.economy.snapshot.objectives.tutorial.completed), true);
 
-    const runStartedAtMs = Date.now();
-    // --- Natural dive loop: real sessions, real economy, real ads; only wall-clock is compressed ---
+    // --- Natural dive loop: real sessions, real economy, rotating real daily budgets ---
     const dives = [];
     let reached2400 = false, deaths = 0, rescues = 0, oxygenAds = 0, pearlIncome = 0;
     for (let n = 1; n <= MAX_DIVES && !reached2400; n++) {
-      // Phase A dives 1-10: the safe speed-farm profile. Phase B: the full-depth push.
-      await page.evaluate(strategy => { window.__strategy = strategy; }, n <= 10 ? 'farm' : 'push');
-      const record = await page.evaluate(async ({ n, techEffects, sunlight }) => {
-        const c = window.c, s = c.session;
-        c.enabled = false;
-        // A page reload wipes injected globals; re-arm the mock video driver and the tech
-        // table here so every dive starts with real, working rescue/oxygen eligibility.
-        window.__techEffect = techEffects;
-        window.testDriver ??= { isMock: true, shows: 0, async load() {}, async show() { this.shows++; return 'completed'; } };
-        c.configureAds(window.testDriver);
-        const startPearls = BigInt(c.economy.snapshot.wallet.pearl);
-        const startCrystal = BigInt(c.economy.snapshot.wallet.crystal);
-        const startState = { attributes: { ...c.economy.snapshot.attributes }, level: c.economy.snapshot.playerLevel, tech: c.economy.snapshot.tech.length,
-          state: s.state, seconds: +s.snapshot.activeSeconds.toFixed(1), paused: [...s.pause.reasons], diveId: s.diveId, depth: Math.floor(s.depth) };
-        const gateAtStart = s.content.gateDepth ?? null, bossesBefore = s.battle.contentProgress.defeatedBosses.length;
-        let usedRescue = 0, usedOxygen = 0, deathsThisDive = 0, gateAttempted = false, gateKills = 0;
-        const decisions = { oxygenAttempts: 0, oxygenOk: 0, oxygenFailed: 0, rescueAttempts: 0, rescueOk: 0, returnCause: 'surface' };
-        // Boss feasibility (pure arithmetic on the real buildable state; no game state is written):
-        // can the guardian die inside the oxygen budget this depth allows?
-        const mult = () => (1 + .05 * c.economy.snapshot.attributes.attack) *
-          (1 + c.economy.snapshot.tech.filter(t => t.startsWith('attack.')).reduce((a, id) => a + (window.__techEffect?.[id] ?? 0), 0));
-        const oxygenRate = () => {
-          const attr = c.economy.snapshot.attributes.oxygen;
-          const tech = 1 + c.economy.snapshot.tech.filter(t => t.startsWith('oxygen.')).reduce((a, id) => a + (window.__techEffect?.[id] ?? 0), 0);
-          // DiveSession halves consumption while the active layer is sunlight (<800m).
-          return 120 / (120 * (1 + .01 * attr)) / tech * 0.5;
-        };
-        /** DPS/oxygen feasibility — the economic question the push profile is allowed to test. */
-        const gateFeasible = () => {
-          const gate = s.content.gateDepth;
-          if (gate === undefined) return true;
-          const bossHp = 50 * Math.pow(1.18, Math.min(23, Math.floor(gate / 100))) * 40 * (gate <= 800 ? sunlight.bossHp : 1);
-          const rate = oxygenRate() * (1 + .2 * Math.floor(gate / 500));
-          const bars = 1 + 3; // ads.unlockLevel = 1: the 3 daily refills are available from the first dive
-          const window = 120 / rate * bars * .8;
-          return bossHp / (53 * mult()) <= window;
-        };
-        /** Survivability assumption under test: can the pool survive four guardian contacts?
-         *  Recorded, never used to lock the gate — the push profile attempts whenever feasible. */
-        const gateSurvivable = () => {
-          const gate = s.content.gateDepth;
-          if (gate === undefined) return true;
-          const bandAttack = 8 * Math.pow(1.12, Math.min(23, Math.floor(gate / 100)));
-          const guardian = bandAttack * 4 * (gate <= 800 ? sunlight.bossAttack : 1);
-          return s.maxHp >= guardian * 4 * 1.35;
-        };
-        const pushing = window.__strategy === 'push';
-        const feasible = gateFeasible(), survivable = gateSurvivable();
-        window.__progress = { feasible, survivable, angle: Math.PI / 2 };
-        const steer = () => {
-          const b = s.battle, p = b.player, gate = s.content.gateDepth ?? 2400;
-          const state = window.__progress;
-          // 'farm' sweeps only water it can clear (safe speed-farming profile). 'push' works
-          // the gate whenever DPS/oxygen arithmetic says the guardian is killable, regardless
-          // of the survivability assumption; otherwise it farms the deepest band it can clear.
-          const power = 140 + 45 * c.economy.snapshot.attributes.attack + 12 * c.economy.snapshot.attributes.hp;
-          const safeCeiling = Math.max(260, Math.min(gate - 150, power));
-          const ceiling = pushing && state.feasible ? gate : safeCeiling;
-          const boss = [...b.enemies.values()].find(e => e.kind === 'boss');
-          const fighting = pushing && state.feasible && boss;
-          state.angle += 0.017;
-          let x, y;
-          if (fighting) {
-            // Orbit the guardian inside weapon range: stay at ~175 units, never corner against it.
-            const d = Math.hypot(p.x - boss.x, p.y - boss.y) || 1;
-            const tx = boss.x + Math.cos(state.angle) * 175, ty = boss.y + Math.sin(state.angle) * 175;
-            x = tx - p.x; y = ty - p.y;
-            if (d < 120) { x = p.x - boss.x; y = p.y - boss.y; }
-          } else {
-            // Loop-strafe on an ellipse: the path never crosses itself, so chasers trail behind
-            // instead of being reversed into at turn-around points.
-            const cruise = Math.max(160, ceiling - 160);
-            x = Math.cos(state.angle) * 230 - p.x;
-            y = cruise + Math.sin(state.angle) * 130 - p.y;
-            if (p.y > ceiling - 30 && y > 0) y = 0;
-            // Ground loot is the crystal economy (pickup radius is 0 at base stats, so the
-            // diver must walk over drops). Farm dives chase every drop; push dives only sweep
-            // nearby drops so the push to the gate still makes progress.
-            // Sweep nearby drops at or below the current depth. Chasing drops above drags the
-            // diver back toward the surface (where most early kills happen) and stalls descent.
-            if (s.snapshot.cargo.crystal < s.snapshot.cargoCapacity) {
-              const loot = Array.from(b.loot.values())
-                .filter(item => item.y >= p.y - 30)
-                .sort((a, b2) => Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b2.x - p.x, b2.y - p.y))[0];
-              if (loot && Math.hypot(loot.x - p.x, loot.y - p.y) < 300) { x = loot.x - p.x; y = loot.y - p.y; }
+      if (n > 1) await page.evaluate(stepHours => { window.__clockOffset += stepHours * 3600_000; }, DAY_STEP_HOURS);
+      const record = await Promise.race([
+        page.evaluate(async ({ n, techEffects, layers, killSeconds }) => {
+          const c = window.c, s = c.session;
+          c.enabled = false;
+          // A page reload wipes injected globals; re-arm the mock video driver and the tech
+          // table here so every dive starts with real, working rescue/oxygen eligibility.
+          window.__techEffect = techEffects;
+          window.testDriver ??= { isMock: true, shows: 0, async load() {}, async show() { this.shows++; return 'completed'; } };
+          c.configureAds(window.testDriver);
+          const startPearls = BigInt(c.economy.snapshot.wallet.pearl);
+          const startCrystal = BigInt(c.economy.snapshot.wallet.crystal);
+          const eco = c.economy.snapshot;
+          const start = { attributes: { ...eco.attributes }, level: eco.playerLevel, tech: eco.tech.length,
+            oxygenLeft: c.ads.view.oxygenRemaining, rescueLeft: c.ads.view.rescueRemaining,
+            day: new Date(Date.now()).toISOString().slice(0, 10), gateAtStart: s.content.gateDepth ?? null };
+          let usedRescue = 0, usedOxygen = 0, deathsThisDive = 0, gateAttempted = false;
+          const decisions = { oxygenAttempts: 0, oxygenOk: 0, oxygenFailed: 0, rescueAttempts: 0, rescueOk: 0, returnCause: 'surface' };
+          const guardians = {};
+          const dps = () => 53 * (1 + .05 * c.economy.snapshot.attributes.attack) *
+            (1 + c.economy.snapshot.tech.filter(t => t.startsWith('attack.')).reduce((a, id) => a + (window.__techEffect?.[id] ?? 0), 0));
+          const oxygenRate = depth => {
+            const attr = c.economy.snapshot.attributes.oxygen;
+            const tech = 1 + c.economy.snapshot.tech.filter(t => t.startsWith('oxygen.')).reduce((a, id) => a + (window.__techEffect?.[id] ?? 0), 0);
+            const layer = depth < 800 ? layers.sunlight : depth < 1600 ? layers.twilight : layers.abyss;
+            const relief = depth < layer.maxDepth ? layer.oxygenRateMultiplier : layers.abyss.oxygenRateMultiplier;
+            return 1 / (1 + .01 * attr) / tech * relief * (1 + .2 * Math.floor(depth / 500));
+          };
+          /** Can the current gate's guardian die inside today's remaining oxygen budget? */
+          const gateFeasible = gate => {
+            if (gate === undefined) return false;
+            const bossHp = 50 * Math.pow(1.18, Math.min(23, Math.floor(gate / 100))) * 40 * (gate <= layers.sunlight.maxDepth ? layers.sunlight.bossHp : gate <= layers.twilight.maxDepth ? layers.twilight.bossHp : layers.abyss.bossHp);
+            const budget = (1 + c.ads.view.oxygenRemaining) * 120 / oxygenRate(gate) * .8;
+            return bossHp / dps() <= budget;
+          };
+          /** A failed gate is not retried until the build actually grew (three attribute levels). */
+          const grownSinceFail = gate => {
+            const fail = window.__gateFail?.[gate];
+            const now = c.economy.snapshot.attributes.attack + c.economy.snapshot.attributes.hp;
+            return fail === undefined || now >= fail + 3;
+          };
+          // There is no in-dive healing: a hurt diver banks what it has instead of camping.
+          const hpReturn = .35;
+          window.__progress = { angle: Math.PI / 2 };
+          const steer = () => {
+            const b = s.battle, p = b.player, gate = s.content.gateDepth;
+            const state = window.__progress;
+            // Grow profile: centre the sweep on the deepest band whose normal mob dies inside
+            // killSeconds (sunlight bands use the shipped first-layer HP relief).
+            const band = Math.max(1, Math.min(24, 1 + Math.floor(Math.log(killSeconds * dps() / (50 * (p.y < layers.sunlight.maxDepth ? layers.sunlight.normalHp : 1))) / Math.log(1.18))));
+            state.band = band;
+            const farmCeiling = Math.min((gate ?? 2400) - 110, (band - .5) * 100 + 145);
+            const attempt = gate !== undefined && gateFeasible(gate) && grownSinceFail(gate);
+            const ceiling = attempt ? gate : farmCeiling;
+            const boss = Array.from(b.enemies.values()).find(e => e.kind === 'boss');
+            const fighting = !!boss && attempt;
+            state.angle += 0.017;
+            let x, y;
+            if (fighting) {
+              // Orbit the guardian inside weapon range; never corner against it.
+              const d = Math.hypot(p.x - boss.x, p.y - boss.y) || 1;
+              x = boss.x + Math.cos(state.angle) * 175 - p.x;
+              y = boss.y + Math.sin(state.angle) * 175 - p.y;
+              if (d < 120) { x = p.x - boss.x; y = p.y - boss.y; }
+            } else {
+              // Loop-strafe on an ellipse: the path never crosses itself, so chasers trail
+              // behind instead of being reversed into at turn-around points.
+              const cruise = Math.max(160, ceiling - 160);
+              x = Math.cos(state.angle) * 230 - p.x;
+              y = cruise + Math.sin(state.angle) * 130 - p.y;
+              if (p.y > ceiling - 30 && y > 0) y = 0;
+              // Sweep drops at or below the diver: chasing drops above drags the diver back
+              // toward the surface (where most early kills happen) and stalls descent.
+              if (s.snapshot.cargo.crystal < s.snapshot.cargoCapacity) {
+                const loot = Array.from(b.loot.values()).filter(item => item.y >= p.y - 30)
+                  .sort((a, b2) => Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b2.x - p.x, b2.y - p.y))[0];
+                if (loot && Math.hypot(loot.x - p.x, loot.y - p.y) < 300) { x = loot.x - p.x; y = loot.y - p.y; }
+              }
             }
-          }
-          // Repulsion: outrun every chaser; a moving 120 beats a 30 chase.
-          let fx = 0, fy = 0, cluster = 0, cx = 0, cy = 0;
-          for (const e of b.enemies.values()) {
-            if (e === boss && fighting) continue;
-            const dx = p.x - e.x, dy = p.y - e.y, d = Math.hypot(dx, dy) || 1;
-            const threat = e.kind === 'boss' ? 260 : e.kind === 'elite' ? 170 : 120;
-            if (d < threat) { fx += dx / d * (threat - d); fy += dy / d * (threat - d); }
-            if (d < 200) { cluster++; cx += e.x; cy += e.y; }
-          }
-          if (cluster >= 3) { const dx = p.x - cx / cluster, dy = p.y - cy / cluster, d = Math.hypot(dx, dy) || 1; fx += dx / d * 60; fy += dy / d * 60; }
-          if (boss && !fighting) {
-            const d = Math.hypot(p.x - boss.x, p.y - boss.y) || 1;
-            if (d < 220) { fx += (p.x - boss.x) / d * 130; fy += (p.y - boss.y) / d * 130; }
-          }
-          if (Math.hypot(fx, fy) > 30) {
-            // Never flee into a boundary: the gate clamp and world walls are where divers die.
-            if (fy > 0 && p.y > ceiling - 60) fy = 0;
-            if (fy < 0 && p.y < 60) fy = 0;
-            if (fx > 0 && p.x > 300) fx = 0;
-            if (fx < 0 && p.x < -300) fx = 0;
-            if (Math.hypot(fx, fy) < 30) { x = Math.cos(state.angle) * 100; y = Math.sin(state.angle) * 60; }
-            else { x = fx; y = fy; }
-          }
-          // Hurt: climb to weak water immediately; the hold is the dive's real payoff.
-          if (p.hp < s.maxHp * (pushing ? .25 : .4)) { y = -100; x = p.x > 0 ? -40 : 40; }
-          // LOO-66: <=0m plus 0.35s of held "up" auto-returns the dive. Never aim above the
-          // surface (an ellipse whose bottom dips below 0 silently ends every dive).
-          if (p.y < 90 && y < 0) { y = 0; if (Math.abs(x) < 40) x = state.angle % 6.283 > 3.14 ? -90 : 90; }
-          const norm = Math.hypot(x, y) || 1;
-          return { x: x / norm * 200, y: y / norm * 200 };
-        };
-        for (let frame = 0; frame < 20000; frame++) {
-          if (n <= 3) {
-            const trace = (window.__trace ??= []);
-            if (frame % 150 === 0) {
-              const boss = [...s.battle.enemies.values()].find(e => e.kind === 'boss');
-              trace.push({ t: Math.round(s.snapshot.activeSeconds), y: Math.round(s.battle.player.y), hp: Math.round(s.battle.player.hp),
-                x: Math.round(s.battle.player.x), n: s.battle.enemies.size, boss: boss ? Math.round(Math.hypot(boss.x - s.battle.player.x, boss.y - s.battle.player.y)) : null });
+            let fx = 0, fy = 0, cluster = 0, cx = 0, cy = 0;
+            for (const e of b.enemies.values()) {
+              if (e === boss && fighting) continue;
+              const dx = p.x - e.x, dy = p.y - e.y, d = Math.hypot(dx, dy) || 1;
+              const threat = e.kind === 'boss' ? 260 : e.kind === 'elite' ? 170 : 120;
+              if (d < threat) { fx += dx / d * (threat - d); fy += dy / d * (threat - d); }
+              if (d < 200) { cluster++; cx += e.x; cy += e.y; }
             }
-          }
-          if (s.state === 'RescuePending') {
-            deathsThisDive++;
-            decisions.rescueAttempts++;
-            if (c.ads.view.rescueRemaining > 0) {
-              await c.ads.watch('rescue');
-              if (s.state === 'Running') { usedRescue++; decisions.rescueOk++; } // only claims that revived the diver
+            if (cluster >= 3) { const dx = p.x - cx / cluster, dy = p.y - cy / cluster, d = Math.hypot(dx, dy) || 1; fx += dx / d * 60; fy += dy / d * 60; }
+            if (boss && !fighting) {
+              const d = Math.hypot(p.x - boss.x, p.y - boss.y) || 1;
+              if (d < 220) { fx += (p.x - boss.x) / d * 130; fy += (p.y - boss.y) / d * 130; }
             }
-            if (s.state === 'RescuePending') s.declineRescue();
+            if (Math.hypot(fx, fy) > 30) {
+              // Never flee into a boundary: the gate clamp and world walls are where divers die.
+              if (fy > 0 && p.y > ceiling - 60) fy = 0;
+              if (fy < 0 && p.y < 60) fy = 0;
+              if (fx > 0 && p.x > 300) fx = 0;
+              if (fx < 0 && p.x < -300) fx = 0;
+              if (Math.hypot(fx, fy) < 30) { x = Math.cos(state.angle) * 100; y = Math.sin(state.angle) * 60; }
+              else { x = fx; y = fy; }
+            }
+            if (p.hp < s.maxHp * hpReturn) { y = -100; x = p.x > 0 ? -40 : 40; }
+            // LOO-66: <=0m plus 0.35s of held "up" auto-returns the dive. Never aim above the
+            // surface (an ellipse whose bottom dips below 0 silently ends every dive).
+            if (p.y < 90 && y < 0) { y = 0; if (Math.abs(x) < 40) x = state.angle % 6.283 > 3.14 ? -90 : 90; }
+            const norm = Math.hypot(x, y) || 1;
+            return { x: x / norm * 200, y: y / norm * 200 };
+          };
+          let lastProgress = { kills: 0, depth: 0, at: 0 };
+          for (let frame = 0; frame < 20000; frame++) {
+            if (s.state === 'RescuePending') {
+              deathsThisDive++; decisions.rescueAttempts++;
+              if (c.ads.view.rescueRemaining > 0) {
+                await Promise.race([c.ads.watch('rescue'), new Promise(r => setTimeout(() => r(decisions.rescueStalled = true), 30000))]);
+                if (s.state === 'Running') { usedRescue++; decisions.rescueOk++; }
+              }
+              if (s.state === 'RescuePending') s.declineRescue();
+            }
+            if (s.state !== 'Running') break;
+            // Oxygen first, return last: the 15% prompt is the real refill eligibility, and the
+            // <30% bail-out only fires once the daily refills are gone (or a refill just failed).
+            const ratio = s.oxygen / s.oxygenCapacity;
+            if (ratio < .15 && c.ads.view.oxygenPrompt && c.ads.view.oxygenRemaining > 0 && !decisions.oxygenFailed) {
+              decisions.oxygenAttempts++;
+              await Promise.race([c.ads.watch('oxygen'), new Promise(r => setTimeout(() => r(decisions.oxygenStalled = true), 30000))]);
+              if (s.oxygen / s.oxygenCapacity > .9) { usedOxygen++; decisions.oxygenOk++; } else decisions.oxygenFailed++;
+            } else if (ratio < .3 && (c.ads.view.oxygenRemaining === 0 || decisions.oxygenFailed)) {
+              decisions.returnCause = 'oxygen-exhausted'; s.requestReturn();
+            } else if (s.snapshot.cargo.crystal >= s.snapshot.cargoCapacity && !gateFeasible(s.content.gateDepth)) {
+              decisions.returnCause = 'cargo-full'; s.requestReturn();
+            } else if (s.battle.player.hp < s.maxHp * hpReturn) {
+              decisions.returnCause = 'hp'; s.requestReturn();
+            } else if (s.snapshot.activeSeconds > 540) {
+              decisions.returnCause = 'time'; s.requestReturn();
+            }
+            if (s.state !== 'Running') break;
+            // Watchdog: a paused session or a stalled run must not spin to the frame cap.
+            const marks = { kills: s.battle.stats.kills, depth: Math.floor(s.battle.stats.maxDepth) };
+            if (marks.kills === lastProgress.kills && marks.depth === lastProgress.depth) {
+              if (frame - lastProgress.at > 30 * 150) { decisions.returnCause = 'no-progress'; s.requestReturn(); }
+            } else lastProgress = { ...marks, at: frame };
+            if (frame % 200 === 0) window.__wd = { frame, t: Math.round(s.snapshot.activeSeconds), paused: [...s.pause.reasons], o2: Math.round(s.oxygen), hp: Math.round(s.battle.player.hp), y: Math.round(s.battle.player.y) };
+            // Guardian telemetry: how much of each guardian did this dive actually chew through?
+            for (const e of s.battle.enemies.values()) {
+              if (e.kind !== 'boss') continue;
+              const g = guardians[e.assetKey] ??= { maxHp: Math.round(e.maxHp), hpMin: Math.round(e.maxHp), ticks: 0, firstAt: Math.round(s.snapshot.activeSeconds) };
+              g.ticks++; if (e.hp < g.hpMin) g.hpMin = Math.round(e.hp);
+            }
+            const gateNow = s.content.gateDepth;
+            if (gateNow !== undefined && s.battle.stats.maxDepth >= gateNow - 90 && Array.from(s.battle.enemies.values()).some(e => e.kind === 'boss')) gateAttempted = true;
+            const v = steer();
+            for (let k = 0; k < 30 && s.state === 'Running'; k++) { s.setInput(v.x, v.y); s.advance(1 / 30); const nv = steer(); v.x = nv.x; v.y = nv.y; }
+            if (s.battle.contentProgress.defeatedBosses.includes('enemy_boss_03_giant_squid') && s.battle.stats.maxDepth >= 2399) break;
           }
-          if (s.state !== 'Running') break;
-          // Oxygen first, return last: the 15% prompt is the real refill eligibility, and the
-          // <30% bail-out only fires once the daily refills are gone (or a refill just failed).
-          const ratio = s.oxygen / s.oxygenCapacity;
-          if (ratio < .15 && c.ads.view.oxygenPrompt && c.ads.view.oxygenRemaining > 0 && !decisions.oxygenFailed) {
-            decisions.oxygenAttempts++;
-            await c.ads.watch('oxygen');
-            if (s.oxygen / s.oxygenCapacity > .9) { usedOxygen++; decisions.oxygenOk++; } else decisions.oxygenFailed++;
-          } else if (ratio < .3 && (c.ads.view.oxygenRemaining === 0 || decisions.oxygenFailed)) {
-            decisions.returnCause = 'oxygen-exhausted'; s.requestReturn();
-          } else if (s.snapshot.cargo.crystal >= s.snapshot.cargoCapacity && !(pushing && feasible && Array.from(s.battle.enemies.values()).some(e => e.kind === 'boss'))) {
-            decisions.returnCause = 'cargo-full'; s.requestReturn();
-          } else if (s.battle.player.hp < s.maxHp * (pushing ? .18 : .25)) {
-            decisions.returnCause = 'hp'; s.requestReturn();
-          } else if (s.snapshot.activeSeconds > 540) {
-            decisions.returnCause = 'time'; s.requestReturn();
+          s.setInput(0, 0);
+          const deepBossKeys = Object.keys(guardians).filter(key => key !== 'enemy_boss_01_angler_king');
+          if (deepBossKeys.length && !deepBossKeys.some(key => s.battle.contentProgress.defeatedBosses.includes(key))) {
+            // A failed deep-gate attempt is not retried until the build grew (grownSinceFail).
+            const now = c.economy.snapshot.attributes.attack + c.economy.snapshot.attributes.hp;
+            const gateOf = { enemy_boss_02_tentacle_warden: 1600, enemy_boss_03_giant_squid: 2400, enemy_boss_04_abyss_whale: 2200 };
+            window.__gateFail ??= {};
+            for (const key of deepBossKeys) if (gateOf[key] !== undefined) window.__gateFail[gateOf[key]] = now;
           }
-          if (s.state !== 'Running') break;
-          if (pushing && feasible && gateAtStart !== null && s.battle.stats.maxDepth >= gateAtStart - 90
-            && Array.from(s.battle.enemies.values()).some(e => e.kind === 'boss')) gateAttempted = true;
-          const v = steer();
-          for (let k = 0; k < 30 && s.state === 'Running'; k++) {
-            // 30Hz control: holding one input for a whole fast-forwarded second lets chasers
-            // close an 80-unit threat gap, so re-aim every step like real per-frame input.
-            s.setInput(v.x, v.y);
-            s.advance(1 / 30);
-            const nv = steer(); v.x = nv.x; v.y = nv.y;
-          }
-          if (s.battle.contentProgress.defeatedBosses.includes('enemy_boss_03_giant_squid') && s.battle.stats.maxDepth >= 2399) break;
-        }
-        const endDiagnostics = { state: s.state, paused: [...s.pause.reasons], oxygen: +s.oxygen.toFixed(1), hp: +s.battle.player.hp.toFixed(1),
-          adsBusy: c.ads.view.busy, adsPending: c.ads.view.rewardPending, diveId: s.diveId,
-          depthNow: Math.floor(s.battle.player.y), maxDepth: Math.floor(s.battle.stats.maxDepth), surfaceHold: s.surfaceHold,
-          hasSubmerged: s.hasSubmerged, manualUp: s.manualUp, movementMode: s.battle.movementMode,
-          cargoCrystal: s.snapshot.cargo.crystal, cargoCap: s.snapshot.cargoCapacity,
-          floorLoot: Array.from(s.battle.loot.values()).reduce((a, l) => a + l.value, 0), floorLootCount: s.battle.loot.size };
-        s.setInput(0, 0);
-        const finished = { kills: s.battle.stats.kills, seconds: s.snapshot.activeSeconds, depth: Math.floor(s.battle.stats.maxDepth), bosses: Array.from(s.battle.contentProgress.defeatedBosses) };
-        if (s.state === 'Running') s.requestReturn();
-        if (s.state === 'RescuePending') s.declineRescue();
-        if (s.state === 'Returning') s.arriveHarbor();
-        let settled = false;
-        if (s.state === 'PendingSettlement') { try { c.dives.settle(s); settled = true; } catch { settled = false; } }
-        // The disabled controller never painted the dive; draw the settled overlay so the
-        // real primary-touch button actually receives the click.
-        c.hud.render(s, '', c.ads.view, c.economy.snapshot);
-        const wallet = c.economy.snapshot.wallet;
-        gateKills = s.battle.contentProgress.defeatedBosses.length - bossesBefore;
-        return { finished, wallet, settled, usedRescue, usedOxygen, deaths: deathsThisDive, reason: s.settlement?.reason,
-          decisions, strategy: window.__strategy || 'push', feasible, survivable, gateAttempted, gateKills, gateAtStart, endDiagnostics,
-          start: startState, income: (BigInt(wallet.crystal) - startCrystal).toString(),
-          depthPerSecond: +(finished.depth / Math.max(1, finished.seconds)).toFixed(2),
-          finalAttributes: { ...c.economy.snapshot.attributes }, finalLevel: c.economy.snapshot.playerLevel,
-          trace: n <= 3 ? (window.__trace ?? []).splice(0) : undefined,
-          pearlGain: (BigInt(wallet.pearl) - startPearls).toString() };
-      }, { n, techEffects: Object.fromEntries(balance.tech.nodes.map(node => [node.id, node.effect])), sunlight: SUNLIGHT });
+          const finished = { kills: s.battle.stats.kills, seconds: Math.round(s.snapshot.activeSeconds), depth: Math.floor(s.battle.stats.maxDepth),
+            bosses: Array.from(s.battle.contentProgress.defeatedBosses), lootCollected: s.battle.stats.lootCollected };
+          if (s.state === 'Running') s.requestReturn();
+          if (s.state === 'RescuePending') s.declineRescue();
+          if (s.state === 'Returning') s.arriveHarbor();
+          let settled = false;
+          if (s.state === 'PendingSettlement') { try { c.dives.settle(s); settled = true; } catch { settled = false; } }
+          // The disabled controller cannot repaint; draw the settled overlay so the real
+          // primary-touch button actually receives the click.
+          c.hud.render(s, '', c.ads.view, c.economy.snapshot);
+          const wallet = c.economy.snapshot.wallet;
+          return { finished, wallet, settled, usedRescue, usedOxygen, deaths: deathsThisDive, reason: s.settlement?.reason,
+            decisions, guardians, gateAttempted, start,
+            income: (BigInt(wallet.crystal) - startCrystal).toString(),
+            end: { hp: Math.round(s.battle.player.hp), oxygen: Math.round(s.oxygen), cargo: s.snapshot.cargo.crystal, cap: s.snapshot.cargoCapacity, enemies: s.battle.enemies.size, floorLoot: Array.from(s.battle.loot.values()).reduce((a, l) => a + l.value, 0) },
+            finalAttributes: { ...c.economy.snapshot.attributes }, finalLevel: c.economy.snapshot.playerLevel, techCount: c.economy.snapshot.tech.length,
+            pearlGain: (BigInt(wallet.pearl) - startPearls).toString() };
+        }, { n, techEffects: Object.fromEntries(balance.tech.nodes.map(node => [node.id, node.effect])), layers: LAYER_TUNING, killSeconds: KILL_SECONDS }),
+        new Promise((_, reject) => setTimeout(async () => {
+          const wd = await page.evaluate(() => ({ wd: window.__wd, view: window.c?.ads?.view, state: window.c?.session?.state })).catch(e => ({ evalError: String(e) }));
+          reject(new Error(`DIVE EVALUATE HANG dive ${n} :: ${JSON.stringify(wd)}`));
+        }, Number(process.env.DIVE_WATCHDOG_MS || 240000)))]);
+      dives.push({ n, ...record });
       deaths += record.deaths;
       rescues += record.usedRescue; oxygenAds += record.usedOxygen;
       pearlIncome += Number(record.pearlGain || 0);
-      if (record.finished.bosses.includes('enemy_boss_03_giant_squid') && record.finished.depth >= 2399) {
-        record.spent = '0'; reached2400 = true; dives.push({ n, ...record }); break;
-      }
+      if (record.finished.bosses.includes('enemy_boss_03_giant_squid') && record.finished.depth >= 2399) { reached2400 = true; break; }
       // Return to harbor through the real Settled entry, then spend through the real services.
       await click(page, 'primary-touch'); await harborReady(page);
       if (await page.evaluate(() => window.h.view.panel === 'poster')) await click(page, 'close');
       record.spent = await spend(page, n);
-      dives.push({ n, ...record });
       await click(page, 'LaunchButton'); await diveReady(page);
     }
     const final = await page.evaluate(() => {
@@ -308,10 +310,10 @@ test(`${target}: natural economy progression reaches all three sea layers withou
     });
     await page.screenshot({ path: `${artifacts}/final-${target}.png` });
     await writeFile(`${artifacts}/progression-${target}.json`, JSON.stringify({
-      commit, run: { startedAt: runStartedAt, finishedAt: new Date().toISOString(), wallSeconds: (Date.now() - runStartedAtMs) / 1000, target, maxDives: MAX_DIVES },
-      config: { attributes: balance.attributes, drops: balance.drops, adsSlots: balance.ads.slots, adsUnlockLevel: balance.ads.unlockLevel,
-        sunlight: SUNLIGHT, enemyTuning: { baseHp: 50, hpGrowth: 1.18, baseAttack: 8, attackGrowth: 1.12, bossHpMultiplier: 40, bossAttackMultiplier: 4 },
-        spawnIntervalTicks: 24, contactIframeTicks: 45, cargoBase: balance.attributes.baseValues[4] },
+      commit, run: { startedAt: runStartedAt, finishedAt: new Date().toISOString(), wallSeconds: (Date.now() - runStartedAtMs) / 1000, target, maxDives: MAX_DIVES, dayStepHours: DAY_STEP_HOURS, killSeconds: KILL_SECONDS },
+      config: { attributes: balance.attributes, drops: balance.drops, adsSlots: balance.ads.slots, adsUnlockLevel: balance.ads.unlockLevel, layerTuning: LAYER_TUNING,
+        enemyTuning: { baseHp: 50, hpGrowth: 1.18, baseAttack: 8, attackGrowth: 1.12, bossHpMultiplier: 40, bossAttackMultiplier: 4 },
+        spawnIntervalTicks: 24, contactIframeTicks: 45, cargoBase: balance.attributes.baseValues[4], session: balance.session },
       tutorial, dives, final, deaths, rescues, oxygenAds, pearlIncome, reached2400, errors }, null, 2));
     assert.equal(reached2400, true, `natural progression must reach 2400m within ${MAX_DIVES} dives`);
     assert.ok(final.record.depth >= 2399, `depth record ${final.record?.depth}`);
@@ -349,8 +351,6 @@ async function spend(page, dive) {
       const affordable = options()
         .filter(o => o.cost <= wallet() - RESERVE && wallet() >= o.cost)
         .filter(o => !o.core || o.cores >= o.core)
-        // A progression-minded player buys what unblocks the next gate: damage first, then
-        // oxygen window (attribute + the oxygen tech tree), then survivability.
         .map(o => ({ ...o, ratio: Number(o.gain) / Number(o.cost)
           * (o.kind === 'attribute.upgrade' && o.attribute === 'attack' && o.level < 24 ? 2.5 : 1)
           * (o.kind === 'attribute.upgrade' && o.attribute === 'oxygen' ? 1.5 : 1)

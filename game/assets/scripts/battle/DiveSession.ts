@@ -1,6 +1,6 @@
-import { SUNLIGHT_TUNING } from './SeaContent';
+import { tuningFor } from './SeaContent';
 import { Battle } from './Battle';
-import { STEP_SECONDS } from './model';
+import { seedForDive, STEP_SECONDS } from './model';
 import type { BattleOptions } from './model';
 import { PauseManager } from './PauseManager';
 import { DEFAULT_BALANCE, monsterDrop, integer } from '@abyss-hunter/shared';
@@ -92,7 +92,9 @@ export class DiveSession {
     }
     nonnegative(this.depthIncrement);
     this.oxygen = this.oxygenCapacity;
-    this.battle = new Battle({ ...options.battle, content: options.battle?.content ?? options.battle?.spawn !== false, collectLoot: value => this.collect('crystal', value), onKill: enemy => {
+    // Every dive owns a deterministic spawn tape derived from its id, so no two dives share
+    // the same random draw sequence; explicit seeds (fixtures, checkpoints) still win.
+    this.battle = new Battle({ ...options.battle, seed: options.battle?.seed ?? seedForDive(options.diveId), content: options.battle?.content ?? options.battle?.spawn !== false, collectLoot: value => this.collect('crystal', value), onKill: enemy => {
       const drop = monsterDrop(enemy.kind, Math.min(enemy.spawnDepth, DEFAULT_BALANCE.drops.maxDepth), [this.battle.randomSample(), this.battle.randomSample()]);
       this.xp += DEFAULT_BALANCE.progression.killXp[enemy.kind];
       for (const kind of ['pearl', 'marrow', 'core'] as const) this.collect(kind, drop[kind]);
@@ -171,7 +173,7 @@ export class DiveSession {
       if (this.depth > 0) this.hasSubmerged = true;
       this.activeSeconds += STEP_SECONDS;
       const rate = this.baseRate * (1 + this.depthIncrement * Math.floor(this.depth / 500))
-        * (this.battle.contentEnabled && this.battle.activeContentLayer === 'sunlight' ? SUNLIGHT_TUNING.oxygenRateMultiplier : 1);
+        * (this.battle.contentEnabled ? tuningFor(this.battle.activeContentLayer).oxygenRateMultiplier : 1);
       const drySeconds = Math.max(0, STEP_SECONDS - this.oxygen / rate);
       this.oxygen = Math.max(0, this.oxygen - rate * STEP_SECONDS);
       this.battle.player.hp = Math.max(0, this.battle.player.hp - this.maxHp * 0.02 * drySeconds);

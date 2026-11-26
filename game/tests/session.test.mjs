@@ -168,3 +168,14 @@ test('invalid numeric inputs do not poison session state', () => {
   assert.throws(() => make({ diveId: '' }), RangeError);
   near(s.snapshot.oxygen, 120);
 });
+
+test('each dive derives its own spawn tape from the dive id; explicit seeds still win', () => {
+  const tape = s => { const out = []; for (let i = 0; i < 4; i++) out.push(s.battle.random.next()); return out; };
+  const a = make({ battle: {} }), b = make({ diveId: 'dive-53', battle: {} });
+  assert.ok(a.battle.seed !== b.battle.seed, 'different dive ids must not share a spawn tape');
+  assert.ok(a.battle.seed > 0 && a.battle.seed < 2 ** 32);
+  assert.equal(make({ diveId: 'dive-52', battle: {} }).battle.seed, a.battle.seed, 'the same dive id replays the same tape');
+  assert.deepEqual(tape(make({ diveId: 'dive-52', battle: {} })), tape(a));
+  assert.notDeepEqual(tape(b), tape(a));
+  assert.equal(make({ battle: { seed: 7 } }).battle.seed, 7, 'an explicit seed wins over the derivation');
+});

@@ -248,3 +248,23 @@ for (const count of [40, 80]) test(`${count} enemies: four weapons sustain 900 t
   }
   assert.equal(b.stats.lootCollected + [...b.loot.values()].reduce((sum, l) => sum + l.value, 0), b.stats.kills * 10);
 });
+
+test('spawn tapes derive from the dive seed; unclaimed battles keep the default tape', () => {
+  const { Battle } = api();
+  const tape = battle => { const out = []; for (let i = 0; i < 4; i++) out.push(battle.random.next()); return out; };
+  const plain = new Battle({ spawn: false, weapons: [] });
+  assert.equal(plain.seed, 1, 'battles constructed without a seed keep the deterministic default');
+  assert.deepEqual(tape(plain), tape(new Battle({ spawn: false, weapons: [] })));
+  assert.deepEqual(tape(new Battle({ seed: 7, spawn: false, weapons: [] })), tape(new Battle({ seed: 7, spawn: false, weapons: [] })));
+  assert.notDeepEqual(tape(new Battle({ seed: 8, spawn: false, weapons: [] })), tape(plain));
+});
+
+test('the seed round-trips through checkpoints so any dive stays replayable', () => {
+  const { Battle } = api();
+  const battle = new Battle({ seed: 12345, content: true, weapons: [] });
+  battle.step();
+  const restored = new Battle({ spawn: false, weapons: [] });
+  restored.restore(JSON.parse(JSON.stringify(battle.checkpoint())));
+  assert.equal(restored.seed, 12345);
+  assert.equal(restored.random.next(), battle.random.next());
+});

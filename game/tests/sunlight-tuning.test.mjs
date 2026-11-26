@@ -2,15 +2,24 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadBattle } from './battle-loader.mjs';
 const api = loadBattle();
-test('sunlight is survivable while twilight and abyss retain their original strength', () => {
+test('every sea layer keeps its own relief dial; deep layers use the shipped per-layer tables', () => {
   assert.ok(api.enemyStrength('normal', 200).attack < 4);
   assert.equal(api.enemyStrength('boss', 700).maxHp,50*1.18**7*40*api.SUNLIGHT_TUNING.bossHp);
   assert.ok(api.enemyStrength('boss', 700).attack < 45);
-  for (const depth of [800, 900, 1600, 2300, 2400]) {
-    const band = Math.min(23, Math.floor(depth / 100));
-    assert.equal(api.enemyStrength('normal', depth).maxHp, 50 * 1.18 ** band);
-    assert.equal(api.enemyStrength('boss', depth).attack, 8 * 1.12 ** band * 4);
+  const tableOf = depth => depth < 800 ? api.SUNLIGHT_TUNING : depth < 1600 ? api.TWILIGHT_TUNING : api.ABYSS_TUNING;
+  for (const depth of [800, 900, 1200, 1600, 2300, 2400]) {
+    const band = Math.min(23, Math.floor(depth / 100)), table = tableOf(depth);
+    assert.equal(api.enemyStrength('normal', depth).maxHp, 50 * 1.18 ** band * table.normalHp);
+    assert.equal(api.enemyStrength('elite', depth).maxHp, 50 * 1.18 ** band * 8 * table.eliteHp);
+    assert.equal(api.enemyStrength('boss', depth).maxHp, 50 * 1.18 ** band * 40 * table.bossHp);
+    assert.equal(api.enemyStrength('boss', depth).attack, 8 * 1.12 ** band * 4 * table.bossAttack);
+    assert.equal(api.enemyStrength('normal', depth).attack, 8 * 1.12 ** band * table.attack);
   }
+  // The deep relief must stay a relief: every deep dial sits strictly under its sunlight
+  // counterpart's boss numbers and never above the unrelieved curve.
+  assert.ok(api.enemyStrength('boss', 1600).maxHp < 50 * 1.18 ** 16 * 40);
+  assert.ok(api.enemyStrength('boss', 2400).maxHp < 50 * 1.18 ** 24 * 40);
+  assert.ok(api.enemyStrength('normal', 1600).attack < 8 * 1.12 ** 16);
 });
 test('sunlight oxygen pacing leaves at least two minutes without changing deep-water oxygen', () => {
   const session = new api.DiveSession({ diveId: 'sunlight-o2', battle: { spawn: false, content: true } });
@@ -20,7 +29,8 @@ test('sunlight oxygen pacing leaves at least two minutes without changing deep-w
   deep.battle.defeatedBosses.add('enemy_boss_01_angler_king');
   deep.battle.player.y = 1000;
   for (let i = 0; i < 30; i++) deep.advance(1 / 30);
-  assert.ok(Math.abs(deep.snapshot.oxygen - (120 - 1.4)) < 1e-6);
+  const deepRate = (1 + .2 * 2) * api.TWILIGHT_TUNING.oxygenRateMultiplier; // 1000m sits in the second depth band, times the twilight relief
+  assert.ok(Math.abs(deep.snapshot.oxygen - (120 - deepRate)) < 1e-6);
   const gate = new api.DiveSession({diveId:'sunlight-gate',battle:{spawn:false,content:true,weapons:[]}});
   gate.battle.player.y=800;
   for(let i=0;i<30;i++) gate.advance(1/30);

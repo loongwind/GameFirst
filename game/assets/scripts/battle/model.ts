@@ -59,7 +59,7 @@ export function weaponSpec(input: WeaponInput): WeaponSpec {
 
 export class SeededRandom {
   private state: number;
-  constructor(seed: number) {
+  constructor (seed: number) {
     if (!Number.isSafeInteger(seed)) throw new RangeError('Invalid seed');
     this.state = seed >>> 0 || 0x6d2b79f5;
   }
@@ -74,6 +74,16 @@ export class SeededRandom {
     if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new RangeError('Invalid random state');
     this.state = value;
   }
+}
+
+/** Deterministic per-dive spawn tape: FNV-1a over the dive id, never zero (zero is remapped). */
+export function seedForDive(diveId: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < diveId.length; i++) {
+    hash ^= diveId.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0 || 0x6d2b79f5;
 }
 
 export function body(): Body { return { id: 0, active: false, x: 0, y: 0, previousX: 0, previousY: 0, radius: 0 }; }
