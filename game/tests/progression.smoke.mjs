@@ -257,8 +257,14 @@ test(`${target}: natural economy progression reaches all three sea layers withou
             }
             const gateNow = s.content.gateDepth;
             if (gateNow !== undefined && s.battle.stats.maxDepth >= gateNow - 90 && Array.from(s.battle.enemies.values()).some(e => e.kind === 'boss')) gateAttempted = true;
-            const v = steer();
-            for (let k = 0; k < 30 && s.state === 'Running'; k++) { s.setInput(v.x, v.y); s.advance(1 / 30); const nv = steer(); v.x = nv.x; v.y = nv.y; }
+            let v = steer();
+            for (let k = 0; k < 30 && s.state === 'Running'; k++) {
+              s.setInput(v.x, v.y);
+              s.advance(1 / 30);
+              // Re-aim at 10Hz: stale aim for 100ms closes ~3 units against a 30 u/s chaser,
+              // far inside the threat radii, and keeps the whole run inside wall-clock budget.
+              if (k % 3 === 2) { const nv = steer(); v.x = nv.x; v.y = nv.y; }
+            }
             if (s.battle.contentProgress.defeatedBosses.includes('enemy_boss_03_giant_squid') && s.battle.stats.maxDepth >= 2399) break;
           }
           s.setInput(0, 0);
