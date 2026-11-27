@@ -125,7 +125,10 @@ export class SeaWorldView {
     this.root.setScale(width / 375, width / 375, 1);
     this.root.getComponent(UITransform)!.setContentSize(375, height);
     // Re-layout backgrounds on viewport changes without reloading textures.
+    // Silt sheets are background children: clear must also drop their pooled
+    // references, or the next render reads a destroyed node (LOO-73 rework regression).
     this.clear(this.background); this.scenery = []; this.strips.clear(); this.sceneLayer = undefined;
+    this.silt = [];
   }
   render(session: DiveSession, projection?: WorldProjection): void {
     if (this.dead) return;
@@ -237,6 +240,8 @@ export class SeaWorldView {
    *  only inside a band, alpha ≤ 0.22 (LOO-70 §3 asset spec). */
   private renderSilt(activity: number, layer: SeaLayer, tick: number, cameraY: number): void {
     if (this.lowEnd || !this.common) return;
+    // Any destroyed sheet (e.g. a resize cleared the background) forces a clean rebuild.
+    if (this.silt.some(node => !isValid(node, true))) this.silt = [];
     if (!this.silt.length) {
       const frame = this.common.frames.get('loo70_transition_silt');
       if (!frame) return;

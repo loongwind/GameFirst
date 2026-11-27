@@ -120,7 +120,9 @@ for(const quality of ['high','low'])test(`${phase}: ${quality} semantic objects 
       if([801,1601,1041,1042].includes(depth))await page.screenshot({path:`${artifacts}/walls-${quality}-${depth}.png`});
     }
     await writeFile(`${artifacts}/world-${quality}.json`,JSON.stringify(samples,null,2));
-    for(const sample of samples)for(const strip of sample.strips.filter(s=>s.rate===.78&&s.flips.some(y=>y===-1))){
+    // LOO-70 §2 removed the entity rock walls: the tiling strip set is now the parallax
+    // far backdrop (3 mirrored tiles). It must still cover the logical viewport at every phase.
+    for(const sample of samples)for(const strip of sample.strips.filter(s=>s.ys.length===3&&s.flips.some(y=>y===-1))){
       assert.ok(strip.ys[0]-strip.span/2<=-375);assert.ok(strip.ys[2]+strip.span/2>=375);
     }
   },{navigate:false,width:375,height:667,deviceScaleFactor:1});
@@ -230,8 +232,11 @@ test(`${phase}: native surface return and scenery repro`, { timeout: 90000 }, as
     await writeFile(`${artifacts}/surface.json`, JSON.stringify({ start, down, surface, released, result }, null, 2));
     if (phase === 'after') {
       assert.ok(down.depth>200);assert.equal(surface.state,'Running');assert.equal(released.state,'Running');assert.equal(result.state, 'Settled');
-      assert.ok(down.walls[1].positions[1]>start.walls[1].positions[1]);
-      assert.ok(surface.walls[1].positions[1]<down.walls[1].positions[1]);
+      // LOO-70 §2 removed the rock walls; scenery[0] is the 3-tile parallax far strip and
+      // scenery[1] the single-node flora. Camera-driven scrolling assertions target the tiler.
+      const tiling = walls => walls.find(s => s.positions.length === 3);
+      assert.ok(tiling(down.walls).positions[1]>tiling(start.walls).positions[1]);
+      assert.ok(tiling(surface.walls).positions[1]<tiling(down.walls).positions[1]);
       assert.deepEqual(released.walls,surface.walls,'stationary camera never drifts');
       await page.reload();await page.waitForFunction(()=>typeof System!=='undefined');await page.evaluate(async()=>{window.cc=await System.import('cc');});
       await page.waitForFunction(()=>{window.c=cc.director.getScene()?.getChildByName('Canvas')?.getComponent('DiveController');return c?.session.state==='Settled';});

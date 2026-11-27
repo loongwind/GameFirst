@@ -127,8 +127,12 @@ test(`${target}: combat stats and equipment values match the combat projection a
       const equipment = await inspect([...slotNames, 'SelectedSlot']);
       for (let i = 0; i < 4; i++) {
         const card = stats.slotReadout(state, i);
-        assert.deepEqual(equipment.labels[`slot-${i}-title`], [card.title], `slot ${i} title at ${width}x${height}`);
-        assert.deepEqual(equipment.labels[`slot-${i}-line1`], [card.line1], `slot ${i} line at ${width}x${height}`);
+        // Slot cards render the e39e9a7 display contract: stat strings packed to fit the
+        // clean steel plates (all whitespace collapsed). Pack the module's own output here
+        // so the assertion still derives from the live panel module rather than a literal.
+        const packed = text => text.replace(/\s+/g, '');
+        assert.deepEqual(equipment.labels[`slot-${i}-title`], [packed(card.title)], `slot ${i} title at ${width}x${height}`);
+        assert.deepEqual(equipment.labels[`slot-${i}-line1`], [packed(card.line1)], `slot ${i} line at ${width}x${height}`);
       }
       await page.screenshot({ path: `${artifacts}/equipment-${width}x${height}-${target}.png` });
 
