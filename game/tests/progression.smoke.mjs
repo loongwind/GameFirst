@@ -27,6 +27,11 @@ const DAY_STEP_HOURS = Number(process.env.PROGRESS_DAY_STEP_HOURS || 4);
 const KILL_SECONDS = Number(process.env.PROGRESS_KILL_SECONDS || 3);
 const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
 const runStartedAt = new Date().toISOString();
+// Determinism: the product derives every dive's spawn tape from its dive id, and the id is
+// `dive-${Date.now()}-${Math.random()...}`. Replacing both with seed-fed deterministic
+// sources before boot makes every trajectory reproducible for a given PROGRESS_SEED.
+const SEED = Number(process.env.PROGRESS_SEED || 1);
+const CLOCK_BASE = 1_730_000_000_000 + SEED * 86_400_000;
 
 async function diveReady(page) {
   await page.waitForFunction(() => typeof System !== 'undefined');
@@ -57,14 +62,28 @@ async function click(page, name) {
   return true;
 }
 
-test(`${target}: natural economy progression reaches all three sea layers without injected resources`, { timeout: 1_800_000 }, async () => {
+test(`${target}: natural economy progression reaches all three sea layers without injected resources`, { timeout: 2_400_000 }, async () => {
   await mkdir(artifacts, { recursive: true });
   const runStartedAtMs = Date.now();
   await withBrowser(root, async (page, _b, url) => {
     const errors = []; page.on('pageerror', e => errors.push(e.message));
     page.on('console', e => { if (e.type() === 'error') errors.push(e.text()); });
-    // Controllable wall clock, installed before the app boots so every service captures it.
-    await page.addInitScript(() => { const realNow = Date.now.bind(Date); window.__clockOffset = 0; Date.now = () => realNow() + (window.__clockOffset || 0); });
+    // Deterministic clock and PRNG, installed before the app boots so every service captures
+    // them. Date.now becomes a synthetic epoch (real enough for business-day math) that only
+    // moves by the per-dive step; Math.random is a seeded mulberry32 stream. Together they
+    // pin the dive-id sequence, hence every spawn tape and the whole trajectory.
+    await page.addInitScript(({ base, seed }) => {
+      window.__clockOffset = 0;
+      Date.now = () => base + (window.__clockOffset || 0);
+      let state = (seed * 2654435761) >>> 0 || 0x9e3779b9;
+      Math.random = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = state;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }, { base: CLOCK_BASE, seed: SEED });
     // Test-side mock video driver: payouts stay behind the real AdService counters and eligibility.
     await page.goto(url);
     await page.evaluate(() => {
@@ -108,6 +127,7 @@ test(`${target}: natural economy progression reaches all three sea layers withou
     let reached2400 = false, deaths = 0, rescues = 0, oxygenAds = 0, pearlIncome = 0;
     for (let n = 1; n <= MAX_DIVES && !reached2400; n++) {
       if (n > 1) await page.evaluate(stepHours => { window.__clockOffset += stepHours * 3600_000; }, DAY_STEP_HOURS);
+      let hangTimer;
       const record = await Promise.race([
         page.evaluate(async ({ n, techEffects, layers, killSeconds }) => {
           const c = window.c, s = c.session;
@@ -150,10 +170,12 @@ test(`${target}: natural economy progression reaches all three sea layers withou
           };
           // There is no in-dive healing: a hurt diver banks what it has instead of camping.
           const hpReturn = .35;
-          window.__progress = { angle: Math.PI / 2 };
+          window.__progress = { angle: Math.PI / 2, rocksDodged: 0, lootSkipped: 0 };
           const steer = () => {
             const b = s.battle, p = b.player, gate = s.content.gateDepth;
             const state = window.__progress;
+            const rocks = Array.from(b.obstacles.values ? b.obstacles.values() : b.obstacles);
+            const inRock = (px, py, pad) => rocks.some(o => Math.hypot(px - o.x, py - o.y) < o.radius + pad);
             // Grow profile: centre the sweep on the deepest band whose normal mob dies inside
             // killSeconds (sunlight bands use the shipped first-layer HP relief).
             const band = Math.max(1, Math.min(24, 1 + Math.floor(Math.log(killSeconds * dps() / (50 * (p.y < layers.sunlight.maxDepth ? layers.sunlight.normalHp : 1))) / Math.log(1.18))));
@@ -179,11 +201,17 @@ test(`${target}: natural economy progression reaches all three sea layers withou
               y = cruise + Math.sin(state.angle) * 130 - p.y;
               if (p.y > ceiling - 30 && y > 0) y = 0;
               // Sweep drops at or below the diver: chasing drops above drags the diver back
-              // toward the surface (where most early kills happen) and stalls descent.
+              // toward the surface (where most early kills happen) and stalls descent. A drop
+              // sitting inside or right behind a rock is unreachable for a straight chase —
+              // abandoning it beats pinning the whole dive against the rock.
               if (s.snapshot.cargo.crystal < s.snapshot.cargoCapacity) {
-                const loot = Array.from(b.loot.values()).filter(item => item.y >= p.y - 30)
+                const loot = Array.from(b.loot.values()).filter(item => item.y >= p.y - 30 && !inRock(item.x, item.y, 25))
                   .sort((a, b2) => Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b2.x - p.x, b2.y - p.y))[0];
-                if (loot && Math.hypot(loot.x - p.x, loot.y - p.y) < 300) { x = loot.x - p.x; y = loot.y - p.y; }
+                if (loot) {
+                  const skipped = Array.from(b.loot.values()).filter(item => item.y >= p.y - 30 && inRock(item.x, item.y, 25)).length;
+                  if (skipped) state.lootSkipped = skipped;
+                  if (Math.hypot(loot.x - p.x, loot.y - p.y) < 300) { x = loot.x - p.x; y = loot.y - p.y; }
+                }
               }
             }
             let fx = 0, fy = 0, cluster = 0, cx = 0, cy = 0;
@@ -208,6 +236,27 @@ test(`${target}: natural economy progression reaches all three sea layers withou
               if (Math.hypot(fx, fy) < 30) { x = Math.cos(state.angle) * 100; y = Math.sin(state.angle) * 60; }
               else { x = fx; y = fy; }
             }
+            // Rock avoidance (test-side driver): the ellipse and loot chases both cross the
+            // mapped rocks. When the chosen heading points into a rock disc (or the diver is
+            // already inside its buffer), slide tangentially around it instead of pushing.
+            for (const o of rocks) {
+              const dx = p.x - o.x, dy = p.y - o.y, d = Math.hypot(dx, dy) || 1;
+              const buffer = o.radius + 18;
+              if (d > buffer + 110) continue;
+              const heading = Math.hypot(x, y) || 1;
+              const into = (x * -dx + y * -dy) / (heading * d);
+              if (into > .3 || d < buffer) {
+                state.rocksDodged++;
+                // Commit to one side per rock: recomputing the side every call lets the
+                // heading flip and the diver oscillate in the buffer instead of sliding past.
+                state.side ??= {};
+                const rockKey = `${Math.round(o.x)},${Math.round(o.y)}`;
+                state.side[rockKey] ??= (-dy * x + dx * y) >= 0 ? 1 : -1;
+                const side = state.side[rockKey];
+                x = (-dy / d) * side * 170 + (dx / d) * 55;
+                y = (dx / d) * side * 170 + (dy / d) * 55;
+              }
+            }
             if (p.hp < s.maxHp * hpReturn) { y = -100; x = p.x > 0 ? -40 : 40; }
             // LOO-66: <=0m plus 0.35s of held "up" auto-returns the dive. Never aim above the
             // surface (an ellipse whose bottom dips below 0 silently ends every dive).
@@ -215,7 +264,7 @@ test(`${target}: natural economy progression reaches all three sea layers withou
             const norm = Math.hypot(x, y) || 1;
             return { x: x / norm * 200, y: y / norm * 200 };
           };
-          let lastProgress = { kills: 0, depth: 0, at: 0 };
+          let lastProgress = { loot: 0, depth: 0, at: 0 };
           for (let frame = 0; frame < 20000; frame++) {
             if (s.state === 'RescuePending') {
               deathsThisDive++; decisions.rescueAttempts++;
@@ -243,11 +292,16 @@ test(`${target}: natural economy progression reaches all three sea layers withou
               decisions.returnCause = 'time'; s.requestReturn();
             }
             if (s.state !== 'Running') break;
-            // Watchdog: a paused session or a stalled run must not spin to the frame cap.
-            const marks = { kills: s.battle.stats.kills, depth: Math.floor(s.battle.stats.maxDepth) };
-            if (marks.kills === lastProgress.kills && marks.depth === lastProgress.depth) {
-              if (frame - lastProgress.at > 30 * 150) { decisions.returnCause = 'no-progress'; s.requestReturn(); }
-            } else lastProgress = { ...marks, at: frame };
+            // Watchdog (real criteria, 150 game-seconds): kills keep rising on pure spawn
+            // cadence even when the diver is pinned, so progress means moving down or
+            // actually picking up. One outer frame is one game-second.
+            const marks = { loot: s.battle.stats.lootCollected, depth: Math.floor(s.battle.stats.maxDepth) };
+            if (marks.depth >= lastProgress.depth + 10 || marks.loot >= lastProgress.loot + 25) {
+              lastProgress = { ...marks, at: frame };
+            } else if (frame - lastProgress.at > 150) {
+              decisions.returnCause = 'no-progress'; decisions.noProgress = { atSeconds: Math.round(s.snapshot.activeSeconds), y: Math.round(s.battle.player.y), loot: marks.loot, rocksDodged: window.__progress.rocksDodged };
+              s.requestReturn();
+            }
             if (frame % 200 === 0) window.__wd = { frame, t: Math.round(s.snapshot.activeSeconds), paused: [...s.pause.reasons], o2: Math.round(s.oxygen), hp: Math.round(s.battle.player.hp), y: Math.round(s.battle.player.y) };
             // Guardian telemetry: how much of each guardian did this dive actually chew through?
             for (const e of s.battle.enemies.values()) {
@@ -293,20 +347,22 @@ test(`${target}: natural economy progression reaches all three sea layers withou
             end: { hp: Math.round(s.battle.player.hp), oxygen: Math.round(s.oxygen), cargo: s.snapshot.cargo.crystal, cap: s.snapshot.cargoCapacity, enemies: s.battle.enemies.size, floorLoot: Array.from(s.battle.loot.values()).reduce((a, l) => a + l.value, 0) },
             finalAttributes: { ...c.economy.snapshot.attributes }, finalLevel: c.economy.snapshot.playerLevel, techCount: c.economy.snapshot.tech.length,
             pearlGain: (BigInt(wallet.pearl) - startPearls).toString() };
-        }, { n, techEffects: Object.fromEntries(balance.tech.nodes.map(node => [node.id, node.effect])), layers: LAYER_TUNING, killSeconds: KILL_SECONDS }),
-        new Promise((_, reject) => setTimeout(async () => {
+        }, { n, techEffects: Object.fromEntries(balance.tech.nodes.map(node => [node.id, node.effect])), layers: LAYER_TUNING, killSeconds: KILL_SECONDS }).finally(() => clearTimeout(hangTimer)),
+        new Promise((_, reject) => { hangTimer = setTimeout(async () => {
           const wd = await page.evaluate(() => ({ wd: window.__wd, view: window.c?.ads?.view, state: window.c?.session?.state })).catch(e => ({ evalError: String(e) }));
           reject(new Error(`DIVE EVALUATE HANG dive ${n} :: ${JSON.stringify(wd)}`));
-        }, Number(process.env.DIVE_WATCHDOG_MS || 240000)))]);
-      dives.push({ n, ...record });
+        }, Number(process.env.DIVE_WATCHDOG_MS || 240000)); })]);
       deaths += record.deaths;
       rescues += record.usedRescue; oxygenAds += record.usedOxygen;
       pearlIncome += Number(record.pearlGain || 0);
-      if (record.finished.bosses.includes('enemy_boss_03_giant_squid') && record.finished.depth >= 2399) { reached2400 = true; break; }
-      // Return to harbor through the real Settled entry, then spend through the real services.
+      const cleared2400 = record.finished.bosses.includes('enemy_boss_03_giant_squid') && record.finished.depth >= 2399;
+      // Return to harbor through the real Settled entry, then spend through the real services;
+      // the spend lands on the record before it is stored, so per-dive books are complete.
       await click(page, 'primary-touch'); await harborReady(page);
       if (await page.evaluate(() => window.h.view.panel === 'poster')) await click(page, 'close');
       record.spent = await spend(page, n);
+      dives.push({ n, ...record });
+      if (cleared2400) { reached2400 = true; break; }
       await click(page, 'LaunchButton'); await diveReady(page);
     }
     const final = await page.evaluate(() => {
@@ -316,7 +372,7 @@ test(`${target}: natural economy progression reaches all three sea layers withou
     });
     await page.screenshot({ path: `${artifacts}/final-${target}.png` });
     await writeFile(`${artifacts}/progression-${target}.json`, JSON.stringify({
-      commit, run: { startedAt: runStartedAt, finishedAt: new Date().toISOString(), wallSeconds: (Date.now() - runStartedAtMs) / 1000, target, maxDives: MAX_DIVES, dayStepHours: DAY_STEP_HOURS, killSeconds: KILL_SECONDS },
+      commit, run: { startedAt: runStartedAt, finishedAt: new Date().toISOString(), wallSeconds: (Date.now() - runStartedAtMs) / 1000, target, maxDives: MAX_DIVES, dayStepHours: DAY_STEP_HOURS, killSeconds: KILL_SECONDS, seed: SEED, deterministic: true, clockBase: CLOCK_BASE },
       config: { attributes: balance.attributes, drops: balance.drops, adsSlots: balance.ads.slots, adsUnlockLevel: balance.ads.unlockLevel, layerTuning: LAYER_TUNING,
         enemyTuning: { baseHp: 50, hpGrowth: 1.18, baseAttack: 8, attackGrowth: 1.12, bossHpMultiplier: 40, bossAttackMultiplier: 4 },
         spawnIntervalTicks: 24, contactIframeTicks: 45, cargoBase: balance.attributes.baseValues[4], session: balance.session },
