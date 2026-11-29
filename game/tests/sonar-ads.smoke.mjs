@@ -115,6 +115,9 @@ test(`${target}: actual Cocos sonar, oxygen/rescue buttons, pause overlaps and h
     await click('primary-touch'); await page.waitForFunction(() => window.cc.director.getScene()?.name === 'Harbor');
     await page.evaluate(() => { window.h = window.cc.director.getScene().getChildByName('Canvas').getComponent('HarborController'); }); await page.waitForFunction(() => !!window.h.view);
     assert.equal(await page.evaluate(() => window.h.economy.snapshot.activeDive), null); await shot('return-harbor');
+    // Terminal state dump: a late failure here is readable from the evidence alone.
+    if (errors.length) evidence.push({ scenario: 'console errors', result: errors });
+    evidence.push({ scenario: 'terminal', result: { scene: 'Harbor', activeDive: null, wallet: (await page.evaluate(() => window.h.economy.snapshot.wallet)) } });
     assert.deepEqual(errors, []); await writeFile(`${artifacts}/result-${target}.json`, JSON.stringify({ evidence, errors }, null, 2));
   }, { navigate: false });
 });

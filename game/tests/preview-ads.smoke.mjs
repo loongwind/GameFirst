@@ -26,6 +26,9 @@ async function harbor(page) {
     return !!window.h?.view;
   });
   await page.waitForTimeout(250); // independent preview boot wires this scene
+  // The ad fixtures spend real economy actions; a lingering active dive would make slot
+  // eligibility depend on hidden session state (r4 re-verification caught this timing gap).
+  assert.equal(await page.evaluate(() => window.h.economy.snapshot.activeDive), null, 'harbor fixtures need an empty activeDive');
 }
 async function supply(page, index) { await page.evaluate(i => window.h.view.open('supply', i), index); await page.waitForTimeout(150); }
 async function show(page, button, { skip = false, shot } = {}) {
