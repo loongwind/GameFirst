@@ -50,6 +50,24 @@ test(`${target}: newcomer natural progression without injected resources`, { tim
   await withBrowser(root, async (page, _b, url) => {
     const errors = []; page.on('pageerror', e => errors.push(e.message));
     page.on('console', e => { if (e.type() === 'error') errors.push(e.text()); });
+    // Synthetic clock and seeded PRNG (the same mechanism the progression harness uses), so
+    // every dive id — hence every spawn tape — is a pure function of PROGRESS_SEED. No day
+    // stepping: the whole run stays on one business day, matching the economics the existing
+    // thresholds (first gate ≤ 20 dives, ≤ 2 deaths in the first 10) were measured against.
+    const SEED = Number(process.env.PROGRESS_SEED || 1);
+    const CLOCK_BASE = 1_730_000_000_000 + SEED * 86_400_000;
+    await page.addInitScript(({ base, seed }) => {
+      window.__clockOffset = 0;
+      Date.now = () => base + (window.__clockOffset || 0);
+      let state = (seed * 2654435761) >>> 0 || 0x9e3779b9;
+      Math.random = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = state;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }, { base: CLOCK_BASE, seed: SEED });
     // Test-side mock video driver: payouts stay behind the real AdService counters and eligibility.
     await page.addInitScript(() => {
       let busy = false;
@@ -310,7 +328,7 @@ test(`${target}: newcomer natural progression without injected resources`, { tim
     });
     await page.screenshot({ path: `${artifacts}/final-${target}.png` });
     const median = values => { const a = [...values].sort((a,b) => a-b); return (a[Math.floor((a.length-1)/2)] + a[Math.floor(a.length/2)]) / 2; };
-    const metrics = { firstDeaths: dives[0].deaths, deaths5: dives.slice(0,5).reduce((a,d)=>a+d.deaths,0), deaths10: dives.slice(0,10).reduce((a,d)=>a+d.deaths,0), medianSeconds10: median(dives.slice(0,10).map(d=>d.finished.seconds)), hpReturnRate20: dives.slice(0,20).filter(d=>d.decisions.returnCause==='hp').length / Math.min(20, dives.length), firstGateDive: dives.find(d=>d.finished.bosses.includes('enemy_boss_01_angler_king'))?.n ?? null, maxDepth: Math.max(...dives.map(d=>d.finished.depth)), crystalInflow10: dives.slice(0,10).reduce((a,d)=>a+d.crystalInflow,0), crystalNet10: dives.slice(0,10).reduce((a,d)=>a+(d.crystalNet??d.crystalInflow),0) };
+    const metrics = { firstDeaths: dives[0].deaths, deaths5: dives.slice(0,5).reduce((a,d)=>a+d.deaths,0), deaths10: dives.slice(0,10).reduce((a,d)=>a+d.deaths,0), medianSeconds10: median(dives.slice(0,10).map(d=>d.finished.seconds)), hpReturnRate20: dives.slice(0,20).filter(d=>d.decisions.returnCause==='hp').length / Math.min(20, dives.length), firstGateDive: dives.find(d=>d.finished.bosses.includes('enemy_boss_01_angler_king'))?.n ?? null, maxDepth: Math.max(...dives.map(d=>d.finished.depth)), crystalInflow10: dives.slice(0,10).reduce((a,d)=>a+d.crystalInflow,0), crystalNet10: dives.slice(0,10).reduce((a,d)=>a+(d.crystalNet??d.crystalInflow),0), seed: SEED, clockBase: CLOCK_BASE };
     console.log(JSON.stringify(metrics));
     await writeFile(`${artifacts}/progression-${target}.json`, JSON.stringify({ adsEnabled, metrics, tutorial, dives, final, deaths, rescues, oxygenAds, pearlIncome, reached2400, errors }, null, 2));
     if (process.env.PROGRESS_COMPARE) { const previous = JSON.parse(await readFile(process.env.PROGRESS_COMPARE,'utf8')); assert.ok(metrics.crystalInflow10 <= previous.metrics.crystalInflow10 * 1.3, 'crystal inflow must not inflate by more than 30%'); }

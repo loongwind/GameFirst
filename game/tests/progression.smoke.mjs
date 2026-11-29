@@ -68,6 +68,29 @@ test(`${target}: natural economy progression reaches all three sea layers withou
   await withBrowser(root, async (page, _b, url) => {
     const errors = []; page.on('pageerror', e => errors.push(e.message));
     page.on('console', e => { if (e.type() === 'error') errors.push(e.text()); });
+    // Freeze every DiveController at the first frame its sea is loaded (the same mechanism the
+    // newcomer harness uses). The enabled controller's real-time frames used to consume
+    // spawn-tape ticks between the launch and the driver's `c.enabled = false` — a load-dependent
+    // count that forked whole trajectories (seed 4 dive 38 met its second guardian a game-second
+    // earlier under parallel smokes). EVENT_BEFORE_UPDATE fires before that frame's updates, so
+    // disabling here costs zero game ticks; update(0) then clears the 'assets' pause by hand.
+    await page.addInitScript(() => {
+      let busy = false;
+      const timer = setInterval(async () => {
+        if (typeof System === 'undefined' || busy) return;
+        busy = true;
+        try {
+          const cc = await System.import('cc'), frozen = new WeakSet();
+          cc.director.on(cc.Director.EVENT_BEFORE_UPDATE, () => {
+            const c = cc.director.getScene()?.getChildByName('Canvas')?.getComponent('DiveController');
+            if (c?.hud?.sea.status === 'ready' && !frozen.has(c)) {
+              c.enabled = false; c.update(0); frozen.add(c);
+            }
+          });
+          clearInterval(timer);
+        } catch { busy = false; } // import map is installed by the normal boot
+      }, 1);
+    });
     // Deterministic clock and PRNG, installed before the app boots so every service captures
     // them. Date.now becomes a synthetic epoch (real enough for business-day math) that only
     // moves by the per-dive step; Math.random is a seeded mulberry32 stream. Together they
@@ -91,6 +114,8 @@ test(`${target}: natural economy progression reaches all three sea layers withou
     });
     await page.evaluate(effects => { window.__techEffect = effects; }, Object.fromEntries(balance.tech.nodes.map(n => [n.id, n.effect])));
     await diveReady(page);
+    // The freeze hands the driver a session that has consumed zero game ticks.
+    assert.equal(await page.evaluate(() => window.c.session.snapshot.activeSeconds), 0, 'frozen handoff must start the tutorial at tick zero');
     // --- Tutorial completion on the production fixed clock (real services, no resource injection) ---
     await page.evaluate(() => { window.c.enabled = false; });
     const tutorial = await page.evaluate(async () => {
@@ -132,6 +157,9 @@ test(`${target}: natural economy progression reaches all three sea layers withou
         page.evaluate(async ({ n, techEffects, layers, killSeconds }) => {
           const c = window.c, s = c.session;
           c.enabled = false;
+          // The freeze must hand every dive over at tick zero; a non-zero value means a real-time
+          // frame consumed spawn-tape ticks before the driver took over (packet fork).
+          const handoffSeconds = s.snapshot.activeSeconds;
           // A page reload wipes injected globals; re-arm the mock video driver and the tech
           // table here so every dive starts with real, working rescue/oxygen eligibility.
           window.__techEffect = techEffects;
@@ -342,7 +370,7 @@ test(`${target}: natural economy progression reaches all three sea layers withou
           c.hud.render(s, '', c.ads.view, c.economy.snapshot);
           const wallet = c.economy.snapshot.wallet;
           return { finished, wallet, settled, usedRescue, usedOxygen, deaths: deathsThisDive, reason: s.settlement?.reason,
-            decisions, guardians, gateAttempted, start,
+            decisions, guardians, gateAttempted, start, handoffSeconds,
             income: (BigInt(wallet.crystal) - startCrystal).toString(),
             end: { hp: Math.round(s.battle.player.hp), oxygen: Math.round(s.oxygen), cargo: s.snapshot.cargo.crystal, cap: s.snapshot.cargoCapacity, enemies: s.battle.enemies.size, floorLoot: Array.from(s.battle.loot.values()).reduce((a, l) => a + l.value, 0) },
             finalAttributes: { ...c.economy.snapshot.attributes }, finalLevel: c.economy.snapshot.playerLevel, techCount: c.economy.snapshot.tech.length,
@@ -352,6 +380,7 @@ test(`${target}: natural economy progression reaches all three sea layers withou
           const wd = await page.evaluate(() => ({ wd: window.__wd, view: window.c?.ads?.view, state: window.c?.session?.state })).catch(e => ({ evalError: String(e) }));
           reject(new Error(`DIVE EVALUATE HANG dive ${n} :: ${JSON.stringify(wd)}`));
         }, Number(process.env.DIVE_WATCHDOG_MS || 240000)); })]);
+      assert.equal(record.handoffSeconds, 0, `dive ${n} was handed off after ${record.handoffSeconds}s of real-time frames consumed game ticks`);
       deaths += record.deaths;
       rescues += record.usedRescue; oxygenAds += record.usedOxygen;
       pearlIncome += Number(record.pearlGain || 0);
@@ -376,7 +405,7 @@ test(`${target}: natural economy progression reaches all three sea layers withou
     });
     await page.screenshot({ path: `${artifacts}/final-${target}.png` });
     await writeFile(`${artifacts}/progression-${target}.json`, JSON.stringify({
-      commit, run: { startedAt: runStartedAt, finishedAt: new Date().toISOString(), wallSeconds: (Date.now() - runStartedAtMs) / 1000, target, maxDives: MAX_DIVES, dayStepHours: DAY_STEP_HOURS, killSeconds: KILL_SECONDS, seed: SEED, deterministic: true, clockBase: CLOCK_BASE },
+      commit, run: { startedAt: runStartedAt, finishedAt: new Date().toISOString(), wallSeconds: (Date.now() - runStartedAtMs) / 1000, target, maxDives: MAX_DIVES, dayStepHours: DAY_STEP_HOURS, killSeconds: KILL_SECONDS, seed: SEED, deterministic: true, handoffFrozen: true, clockBase: CLOCK_BASE },
       config: { attributes: balance.attributes, drops: balance.drops, adsSlots: balance.ads.slots, adsUnlockLevel: balance.ads.unlockLevel, layerTuning: LAYER_TUNING,
         enemyTuning: { baseHp: 50, hpGrowth: 1.18, baseAttack: 8, attackGrowth: 1.12, bossHpMultiplier: 40, bossAttackMultiplier: 4 },
         spawnIntervalTicks: 24, contactIframeTicks: 45, cargoBase: balance.attributes.baseValues[4], session: balance.session },

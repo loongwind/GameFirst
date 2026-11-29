@@ -107,15 +107,43 @@ test(`${target}: harbor fast farm, unload, real upgrades/tech/equipment then des
     // Control the production fixed clock, avoiding wall-time waits. No battle damage or HP overrides.
     const shallow = await page.evaluate(() => {
       const c = window.c; c.enabled = false; const s = c.session;
+      // Test-side driver. A straight chase after "the nearest drop" pins the diver against a
+      // rock whenever that drop lies on its far side (≈2.5% of dives ended with 0 crystal), so
+      // the chase only targets drops whose straight line clears every rock, widened by the
+      // diver's collision radius; unreachable drops are left for later.
+      const rocks = Array.from(s.battle.obstacles.values ? s.battle.obstacles.values() : s.battle.obstacles);
+      const lineClearsRock = (ax, ay, bx, by, o, pad) => {
+        const dx = bx - ax, dy = by - ay, length2 = dx * dx + dy * dy || 1;
+        const t = Math.max(0, Math.min(1, ((o.x - ax) * dx + (o.y - ay) * dy) / length2));
+        return Math.hypot(ax + dx * t - o.x, ay + dy * t - o.y) >= o.radius + pad;
+      };
+      const reachable = (p, drop) => rocks.every(o => lineClearsRock(p.x, p.y, drop.x, drop.y, o, s.battle.player.radius + 2));
+      let dodged = 0;
       for (let i = 0; i < 1200 && s.state === 'Running' && s.snapshot.cargo.crystal === 0; i++) {
         s.setInput(0, 0);
+        const p = s.battle.player;
+        const drops = [...s.battle.loot.values()];
         // Follow the actual dropped loot with manual movement; weapons remain configured defaults.
-        const loot = [...s.battle.loot.values()].sort((a, b) => Math.hypot(a.x - s.battle.player.x, a.y - s.depth) - Math.hypot(b.x - s.battle.player.x, b.y - s.depth))[0];
-        if (loot) s.setInput(loot.x - s.battle.player.x, loot.y - s.depth);
+        const loot = drops.filter(drop => reachable(p, drop)).sort((a, b) => Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b.x - p.x, b.y - p.y))[0];
+        if (loot) s.setInput(loot.x - p.x, loot.y - p.y);
+        else if (drops.length) {
+          // Every drop is behind a rock: slide around the rock that is in the way instead of
+          // waiting on it. One side per rock, so the heading cannot flip back and forth.
+          const blocker = rocks.find(o => drops.some(drop => !lineClearsRock(p.x, p.y, drop.x, drop.y, o, 0)));
+          if (blocker) {
+            const dx = p.x - blocker.x, dy = p.y - blocker.y, d = Math.hypot(dx, dy) || 1;
+            window.__seaSlide ??= {};
+            const key = `${blocker.x},${blocker.y}`;
+            window.__seaSlide[key] ??= dy >= 0 ? 1 : -1;
+            const side = window.__seaSlide[key];
+            s.setInput((-dy / d) * side * 170 + (dx / d) * 40, (dx / d) * side * 170 + (dy / d) * 40);
+            dodged++;
+          }
+        }
         s.advance(1 / 30);
       }
       const snapshot = s.snapshot; s.requestReturn(); s.arriveHarbor(); c.dives.settle(s);
-      return { snapshot, wallet: c.economy.snapshot.wallet, kills: s.battle.stats.kills };
+      return { snapshot, wallet: c.economy.snapshot.wallet, kills: s.battle.stats.kills, ticks: s.battle.tick, dodged };
     });
     console.info('Sea loop: shallow farm', JSON.stringify(shallow));
     assert.ok(shallow.kills > 0); assert.ok(BigInt(shallow.wallet.crystal) > 0, JSON.stringify(shallow));
