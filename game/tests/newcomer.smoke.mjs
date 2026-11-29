@@ -195,12 +195,31 @@ test(`${target}: newcomer natural progression without injected resources`, { tim
             if (Math.hypot(fx, fy) < 30) { x = Math.cos(state.angle) * 100; y = Math.sin(state.angle) * 60; }
             else { x = fx; y = fy; }
           }
+          // Rock avoidance (same fix as the hardened progression driver): the opening ellipse
+          // crosses the mapped rocks; a heading into a rock disc slides tangentially around
+          // it, committing to one side per rock so it never oscillates in the buffer.
+          for (const o of b.obstacles) {
+            const dx = p.x - o.x, dy = p.y - o.y, d = Math.hypot(dx, dy) || 1;
+            const buffer = o.radius + 18;
+            if (d > buffer + 110) continue;
+            const heading = Math.hypot(x, y) || 1;
+            const into = (x * -dx + y * -dy) / (heading * d);
+            if (into > .3 || d < buffer) {
+              state.side ??= {};
+              const rockKey = `${Math.round(o.x)},${Math.round(o.y)}`;
+              state.side[rockKey] ??= (-dy * x + dx * y) >= 0 ? 1 : -1;
+              const side = state.side[rockKey];
+              x = (-dy / d) * side * 170 + (dx / d) * 55;
+              y = (dx / d) * side * 170 + (dy / d) * 55;
+            }
+          }
           // Hurt: climb to weak water immediately; the hold is the dive's real payoff.
           if (p.hp < s.maxHp * .4) { y = p.y > 100 ? -100 : 0; x = p.x > 0 ? -40 : 40; }
           if (p.y < 80 && y < 0) y = 20;
           const norm = Math.hypot(x, y) || 1;
           return { x: x / norm * 200, y: y / norm * 200 };
         };
+        let lastProgress = { loot: 0, depth: 0, at: 0 };
         for (let frame = 0; frame < 20000; frame++) {
           if (n <= 3) {
             const trace = (window.__trace ??= []);
@@ -237,6 +256,11 @@ test(`${target}: newcomer natural progression without injected resources`, { tim
             decisions.returnCause = 'time'; s.requestReturn();
           }
           if (s.state !== 'Running') break;
+          // Watchdog (real criteria, 150 game-seconds): progress means descending or picking
+          // up; kills keep rising on spawn cadence even when the diver is pinned.
+          const marks = { loot: s.battle.stats.lootCollected, depth: Math.floor(s.battle.stats.maxDepth) };
+          if (marks.depth >= lastProgress.depth + 10 || marks.loot >= lastProgress.loot + 25) lastProgress = { ...marks, at: frame };
+          else if (frame - lastProgress.at > 150) { decisions.returnCause = 'no-progress'; s.requestReturn(); break; }
           const v = steer();
           for (let k = 0; k < 30 && s.state === 'Running'; k++) {
             // 30Hz control: holding one input for a whole fast-forwarded second lets chasers
