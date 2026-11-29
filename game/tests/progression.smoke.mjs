@@ -363,10 +363,14 @@ test(`${target}: natural economy progression reaches all three sea layers withou
       record.spent = await spend(page, n);
       dives.push({ n, ...record });
       if (cleared2400) { reached2400 = true; break; }
-      await click(page, 'LaunchButton'); await diveReady(page);
+      if (n < MAX_DIVES) { await click(page, 'LaunchButton'); await diveReady(page); }
     }
+    // After the last dive the loop deliberately stays in the harbor (no 81st launch); either
+    // scene's controller carries the economy.
     const final = await page.evaluate(() => {
-      const state = window.c.economy.snapshot;
+      const canvas = window.cc.director.getScene()?.getChildByName('Canvas');
+      const state = (canvas?.getComponent('DiveController') ?? canvas?.getComponent('HarborController'))?.economy.snapshot;
+      if (!state) throw new Error(`final economy unavailable: scene ${window.cc.director.getScene()?.name}`);
       return { wallet: state.wallet, attributes: state.attributes, tech: state.tech, playerLevel: state.playerLevel,
         record: state.objectives.record, bosses: state.objectives.dives, milestones: state.objectives.milestones.length };
     });
