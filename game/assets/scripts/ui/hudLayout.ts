@@ -23,6 +23,27 @@ export function hudLayout(width: number, height: number, insets: HudInsets = { t
   const cardBottom = dockY-8, cardHeight = compact ? touch+8 : touch+56;
   const modalTouch = compact ? touch : Math.max(48,touch);
   const primaryY = modal.y+modal.height-8-2*modalTouch-8;
+  // In-dive notices (save failures, the edge hint, degraded-band loading/error) get a row of
+  // their own, placed against the safe-area inner edge like the dock. The former fixed
+  // `height - 85` ignored the bottom inset and landed on the mount sockets or on the dock.
+  // The row is `touch` tall so the retry button keeps a 44 CSS-px target on short/wide-screen
+  // canvases too, and both stop short of the depth rail, which is drawn from `rail.x`.
+  const rowX = left + 12, railEdge = 351 - right, retryW = 104, gap = 6;
+  let notice: HudRect, seaRetry: HudRect;
+  if (!compact) {
+    // Above the oxygen card: the card is a full-width opaque panel, so a notice below it
+    // would be hidden whenever both are on screen. It sits clear of the joystick zone, and
+    // the retry button takes the right end of the same row beside the text.
+    const rowY = cardBottom - cardHeight - touch - gap, buttonW = Math.max(retryW, touch);
+    seaRetry = rect(railEdge - buttonW, rowY, buttonW, touch);
+    notice = rect(rowX, rowY, seaRetry.x - gap - rowX, touch);
+  } else {
+    // Short screens: the oxygen card is a small panel on the left, so notices and the retry
+    // button stack in the free column to its right, above the mount sockets.
+    const columnX = left + 160, columnW = railEdge - columnX;
+    seaRetry = rect(columnX, dockY - 34 - gap - touch, columnW, touch);
+    notice = rect(columnX, seaRetry.y - gap - touch, columnW, touch);
+  }
   return {
     scale, height: h, top, left, right, compact, cssScale,
     oxygen: rect(left + 18, top + 12, 153 - left, 24),
@@ -31,7 +52,7 @@ export function hudLayout(width: number, height: number, insets: HudInsets = { t
     // then the sonar supply, then surface on the right. Four mount sockets sit above.
     pause: rect(left + 12, dockY, 60, touch),
     sonar: rect(left + 80, dockY, Math.max(80, 130 - left - right), touch),
-    seaRetry: rect(left + 12, dockY + touch + 8, 125 - left - right, touch),
+    notice, seaRetry,
     mounts: rect(left + 12, dockY - 34, 351 - left - right, 26),
     oxygenCard: rect(left + 12, cardBottom-cardHeight, compact ? 142 : 351-left-right, cardHeight),
     oxygenAd: rect(left + (compact ? 16 : 20), cardBottom-touch-(compact ? 4 : 8), compact ? 61 : 170-left-right, touch),

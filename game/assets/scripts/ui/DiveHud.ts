@@ -88,7 +88,11 @@ export class DiveHud {
     this.label('cargo', '', l.cargo.x, l.cargo.y, l.cargo.width, 20, 11, cream);
     this.label('status', '', l.status.x + 4, l.status.y + 2, l.status.width - 8, 22, 11, amber);
     this.label('depth', '', 255 - l.right, l.top + 40, 103, 22, 16, mint);
-    this.label('feedback', '', l.left + 18, l.height - 85, 339 - l.left - l.right, 24, 11, amber);
+    // Notices own a row against the safe-area inner edge (layout.notice). The label is a plain
+    // Label node: it never takes touches, so a drag that starts on it still moves the diver.
+    this.label('feedback', '', l.notice.x + 8, l.notice.y, l.notice.width - 12, l.notice.height, 11, amber);
+    const feedback = this.labels.get('feedback')!;
+    feedback.lineHeight = 16; feedback.verticalAlign = Label.VerticalAlign.CENTER;
     this.label('guidance', '', l.left + 18, l.top + 98, 339 - l.left - l.right, 38, 12, cream);
     this.button('pause', l.pause, '暂停', this.root);
     this.button('return', l.return, '安全返航 ↑', this.root);
@@ -200,11 +204,21 @@ export class DiveHud {
     this.set('guidance', guidance);
     this.set('oxygenBody', `应急供氧 · 今日剩余 ${ads?.oxygenRemaining ?? 0}/3\n空白处仍可拖动，返航始终可用`);
     this.buttons.get('oxygen')!.interactable = (ads?.oxygenRemaining ?? 0) > 0;
-    this.set('feedback', s.state === 'Running' && !session.pause.paused
-      ? (notice || this.sea.boundaryHint || (this.sea.degradedBand ? this.sea.degradedBand.state === 'loading' ? '前方海流探测中 · 可继续本层战斗或上浮' : '前方海流探测失败 · 可重试或继续本层' : '') ) : '');
+    const feedbackText = s.state === 'Running' && !session.pause.paused
+      ? (notice || this.sea.boundaryHint || (this.sea.degradedBand ? this.sea.degradedBand.state === 'loading' ? '前方海流探测中 · 可继续本层战斗或上浮' : '前方海流探测失败 · 可重试或继续本层' : '') ) : '';
+    this.set('feedback', feedbackText);
+    // A dim plate behind the notice keeps it legible over combat and beside the oxygen card.
+    if (feedbackText) this.box(g, l.notice, new Color(5, 27, 40, 190), 7);
     const seaRetry = this.buttons.get('seaRetry')!;
-    seaRetry.node.active = this.sea.degradedBand?.state === 'error';
-    this.labels.get('seaRetry')!.node.active = seaRetry.node.active;
+    const retryShown = this.sea.degradedBand?.state === 'error';
+    seaRetry.node.active = retryShown;
+    this.labels.get('seaRetry')!.node.active = retryShown;
+    // The retry button has no nine-slice skin: draw its steel plate and amber label by hand
+    // while it is on screen, so it reads as an action and stays visibly distinct from the notice.
+    if (retryShown) {
+      this.box(g, l.seaRetry, new Color(245, 183, 79), 9, true);
+      this.labels.get('seaRetry')!.color = ink;
+    }
     // Layer-crossing nameplate: a small non-center plate that follows the band announcer.
     const plate = this.sea.layerPlate;
     const plateLabel = this.labels.get('layerPlate')!;
