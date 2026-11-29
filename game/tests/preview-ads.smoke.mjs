@@ -110,7 +110,11 @@ for (const [width, height] of [[320,640],[375,667],[390,844]]) {
         assert.equal(await count(page,'gift'),0);
         await page.evaluate(() => { window.adClock=Date.now(); window.h.economy.now=()=>window.adClock; window.h.model.now=()=>window.adClock; });
         for (const choice of ['oxygen','cargo']) {
-          if (choice==='cargo') await page.evaluate(() => window.adClock += 86400000);
+          // The next day starts at its UTC+8 business-day boundary, not at "+24h". A flat +24h
+          // leaves under 90 minutes before midnight once the suite starts after 22:30, so the
+          // sonar steps below walk into the day the in-dive phase (+48h) later uses and spend
+          // its quota there: the sonar button is then disabled and its ad never opens.
+          if (choice==='cargo') await page.evaluate(() => { const zone=8*3600000; window.adClock=(Math.floor((window.adClock+zone)/86400000)+1)*86400000-zone; });
           await supply(page,1); await show(page,`blessing-${choice}`);
           assert.equal(await page.evaluate(() => window.h.economy.snapshot.buffs.blessing.choice),choice);
         }
