@@ -26,6 +26,16 @@ async function harbor(page) {
     return !!window.h?.view;
   });
   await page.waitForTimeout(250); // independent preview boot wires this scene
+  // A cold first launch can race the forced settle above: the director is still launching the
+  // Dive scene, loadScene('Harbor') reports "not started", and the controller re-saves the
+  // already-Settled session before the scene retry brings Harbor up. Finish that return with
+  // the same call the real 返回母港 button makes, so the ad fixtures never depend on the window.
+  await page.waitForFunction(() => {
+    const economy = window.h?.economy; if (!economy) return false;
+    const dive = economy.snapshot.activeDive;
+    if (dive?.session?.state === 'Settled') economy.checkpoint(null);
+    return economy.snapshot.activeDive === null;
+  }, null, { timeout: 10000 });
   // The ad fixtures spend real economy actions; a lingering active dive would make slot
   // eligibility depend on hidden session state (r4 re-verification caught this timing gap).
   assert.equal(await page.evaluate(() => window.h.economy.snapshot.activeDive), null, 'harbor fixtures need an empty activeDive');
